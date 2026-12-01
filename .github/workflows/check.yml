@@ -33,10 +33,15 @@ jobs:
       - name: The pull request's files, as data
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
+          # The store's own copy of the pull request: a fork can be unreadable to this token.
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
           path: pr
           persist-credentials: false
+
+      - name: Exactly the commit that was sent
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git -C pr rev-parse HEAD)" = "$HEAD"
 
       - uses: actions/setup-java@v4
         with:
@@ -57,7 +62,7 @@ jobs:
           cat review.md
 
       - name: Tell the author
-        if: always()
+        if: always() && hashFiles('review.md') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
