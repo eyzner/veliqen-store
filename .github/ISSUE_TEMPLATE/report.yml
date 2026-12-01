@@ -1,0 +1,26 @@
+name: Пожаловаться / Report
+description: Что-то в магазине вредное, чужое или не работает / Something in the store is harmful, stolen or broken
+labels: [report]
+body:
+  - type: input
+    id: item
+    attributes:
+      label: Что / What
+      description: Например widgets/misha/news или themes/misha/ember
+    validations:
+      required: true
+  - type: dropdown
+    id: why
+    attributes:
+      label: Почему / Why
+      options:
+        - Вредное или опасное / Harmful or dangerous
+        - Чужое (нарушает авторские права) / Someone else's work
+        - Спам или обман / Spam or a scam
+        - Не работает / Doesn't work
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Подробнее / Details

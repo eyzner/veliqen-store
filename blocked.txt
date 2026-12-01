@@ -1,0 +1,2 @@
+# GitHub-логины, которым нельзя публиковать в магазине, по одному в строке.
+# GitHub logins that may not publish in this store, one per line.

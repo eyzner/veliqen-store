@@ -1,0 +1,80 @@
+name: check
+
+# Anyone's pull request is checked here and merged at once when it passes.
+# pull_request_target runs this file as it is on main, with a token that can merge: the pull request's files
+# are only read, as data, by main's own tools/owl.jar. Nothing from the pull request ever runs.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # The checker writes its reports in UTF-8 whatever the runner's locale.
+  JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: The store's own tools, from main
+        uses: actions/checkout@v4
+        with:
+          path: base
+          persist-credentials: false
+
+      - name: The pull request's files, as data
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LOGIN: ${{ github.event.pull_request.user.login }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > changed.txt
+          set +e
+          java -jar base/tools/owl.jar gate pr base "$LOGIN" changed.txt > review.md
+          echo "code=$?" >> "$GITHUB_OUTPUT"
+          cat review.md
+
+      - name: Tell the author
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file review.md
+
+      - name: Publish
+        if: steps.gate.outputs.code == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Only the commit that was checked: a push made since waits for its own check.
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"
+          # A merge made with this token starts no workflow by itself.
+          gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Not published
+        if: steps.gate.outputs.code != '0'
+        run: exit 1
