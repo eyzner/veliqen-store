@@ -1,0 +1,329 @@
+widget "sysmon" {
+  // A whole-page system monitor tile: CPU load with its history, each core's clock, memory and swap,
+  // network rates, the battery and its power draw, storage, the busiest processes and the phone itself.
+  // Tap the CPU panel or the processes for btop, storage for dua, the battery for Android's battery settings.
+  page: 3
+  order: 1
+  size: 4x6
+  minSize: 4x4
+  padding: 14
+  background: alpha(dark_background, 0.9)
+  meta { description: "Full-page system monitor: CPU, cores, memory, swap, network, battery, storage and top processes"; version: "1.1"; license: "MIT"; category: "system"; aiz: 15 }
+
+  requires { pacman: ["procps-ng", "gawk", "btop", "dua-cli"] }
+
+  // One sample every 2 s: CPU over half a second, memory and swap, each core's clock, the busiest processes.
+  source sys = cmd("""
+    a=($(head -1 /proc/stat)); sleep 0.5; b=($(head -1 /proc/stat))
+    t=$(( (b[1]+b[2]+b[3]+b[4]+b[5]+b[6]+b[7]+b[8]) - (a[1]+a[2]+a[3]+a[4]+a[5]+a[6]+a[7]+a[8]) ))
+    i=$(( b[4]+b[5]-a[4]-a[5] ))
+    f=$(for c in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do echo "$(cat $c/scaling_cur_freq 2>/dev/null || echo 0) $(cat $c/cpuinfo_max_freq 2>/dev/null || echo 1)"; done | awk '{printf "%s[%d,%d]", (NR>1?",":""), $1/1000, $2/1000}')
+    p=$(ps -eo pcpu=,rss=,comm= --sort=-pcpu | grep -v ' ps$' | head -5 | awk '{n=$3; gsub(/[\\"]/,"",n); printf "%s{\"cpu\":%s,\"mem\":%d,\"name\":\"%s\"}", (NR>1?",":""), $1, $2*1024, n}')
+    np=$(ps -e --no-headers | wc -l)
+    up=$(cut -d' ' -f1 /proc/uptime)
+    awk -v t=$t -v i=$i -v f="$f" -v p="$p" -v np=$np -v up=$up '
+      /^MemTotal/{mt=$2} /^MemAvailable/{ma=$2} /^Cached/{ca=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+      END{ c=0; if(t>0) c=(t-i)*100/t; if(c<0) c=0; if(c>100) c=100;
+        printf "{\"cpu\":%.1f,\"memTotal\":%d,\"memUsed\":%d,\"cached\":%d,\"swapTotal\":%d,\"swapUsed\":%d,\"freq\":[%s],\"procs\":[%s],\"count\":%d,\"uptime\":%d}\n",
+          c, mt*1024, (mt-ma)*1024, ca*1024, st*1024, (st-sf)*1024, f, p, np, up }' /proc/meminfo
+  """) every 2s json
+  source disk = cmd("df -B1 /sdcard | awk 'NR==2 {print $2, $3, $4}'") every 1m
+  source pkgs = cmd("pacman -Qq | wc -l") every 10m
+
+  source now = clock every 1s
+  source bat = android.battery
+  source pw = android.power every 3s
+  source net = android.network every 2s
+  source dev = android.device
+  source asys = android.system every 1m
+
+  state down = null
+  state up = null
+  on net {
+    if old != null && value.uptime > old.uptime && value.rx >= old.rx && value.tx >= old.tx {
+      down = (value.rx - old.rx) / (value.uptime - old.uptime)
+      up = (value.tx - old.tx) / (value.uptime - old.uptime)
+    }
+  }
+
+  let cpu = sys.cpu == null ? null : clamp(sys.cpu, 0, 100)
+  let cores = sys.freq ?? []
+  let avgClock = len(cores) ? avg(cores.map(c => c[0] / c[1])) * 100 : null
+  let topClock = len(cores) ? max(cores.map(c => c[0])) : null
+  let mem = sys.memTotal ? sys.memUsed / sys.memTotal * 100 : null
+  let swap = sys.swapTotal ? sys.swapUsed / sys.swapTotal * 100 : null
+  let procs = sys.procs ?? []
+  let busiest = max(procs.map(p => p.cpu)) || 1
+  let dTotal = num(words(disk)[0])
+  let dUsed = num(words(disk)[1])
+  let dFree = num(words(disk)[2])
+  let dPct = dTotal ? dUsed / dTotal * 100 : null
+
+  let cpuH = history(cpu, 60) persist
+  let memH = history(mem, 60) persist
+  let downH = history(down, 60)
+  let upH = history(up, 60)
+  let netPeak = max(max(downH), max(upH), 1024)
+
+
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+  let panel = alpha(surface, 0.45)
+
+  component Grille(n = 3) {
+    Canvas {
+      width: n * 9 + 2
+      height: 12
+      for r in range(2) {
+        for c in range(n) {
+          circle(4 + c * 9, 3 + r * 6, 2, fill: alpha(foreground, 0.22))
+        }
+      }
+    }
+  }
+
+  component Heading(label, note = "") {
+    Row {
+      fill: width
+      align: center
+      gap: 6
+      Text { text: label; fontSize: 13; color: muted; maxLines: 1 }
+      Spacer { weight: 1 }
+      Text { text: note; fontSize: 11; color: alpha(foreground, 0.6); maxLines: 1 }
+    }
+  }
+
+  component Stat(label, value, tint = foreground) {
+    Column {
+      gap: 0
+      Text { text: value; fontSize: 15; color: tint; maxLines: 1 }
+      Text { text: label; fontSize: 10; color: muted; maxLines: 1 }
+    }
+  }
+
+  component Top() {
+    Row {
+      fill: width
+      align: center
+      gap: 8
+      Box { size: 10; radius: 5; background: accent; opacity: now % 2 == 0 ? 1 : 0.25; animate opacity: tween(500ms, "ease") }
+      Column {
+        gap: 0
+        weight: 1
+        Text { text: "system"; fontSize: 16; fontWeight: 500; maxLines: 1 }
+        Text { text: "${lower(dev.model ?? "")} · up ${fmtDuration(sys.uptime)}"; fontSize: 11; color: muted; maxLines: 1 }
+      }
+      Text { spans: [fmtTime(now, "HH:mm"), {text: fmtTime(now, ":ss"), color: muted}]; fontSize: 18; fontWeight: 300; font: mono }
+      Grille { }
+    }
+  }
+
+  component CpuPanel() {
+    Column {
+      fill: width
+      gap: 8
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      onTap: terminal("btop")
+      Row {
+        fill: width
+        align: center
+        gap: 12
+        Box {
+          size: 96
+          align: center
+          Ring { size: 96; value: cpu ?? 0; max: 100; start: 225; sweep: 270; thickness: 8; color: cpu > 85 ? red : accent; track: alpha(foreground, 0.1); animate value: spring() }
+          Column {
+            gap: 0
+            align: center
+            Text { text: "${round(cpu)}"; fontSize: 34; fontWeight: 200; align: center; maxLines: 1; color: cpu > 85 ? red : foreground }
+            Text { text: "% cpu"; fontSize: 11; color: muted; align: center }
+          }
+        }
+        Column {
+          weight: 1
+          gap: 4
+          Heading { label: "${len(cores)} cores"; note: topClock == null ? "" : "peak ${fixed(topClock / 1000, 2)} GHz" }
+          Canvas {
+            fill: width
+            height: 72
+            let n = max(len(cores), 1)
+            let bw = width / n
+            let bh = height - 16
+            for c, i in cores {
+              let pct = clamp(c[0] / c[1], 0, 1)
+              rect(i * bw + 2, 2, bw - 4, bh, radius: 4 * corners, fill: alpha(foreground, 0.08))
+              rect(i * bw + 2, 2 + bh * (1 - pct), bw - 4, max(bh * pct, 3), radius: 4 * corners, fill: mix(alpha(accent, 0.5), accent, pct))
+              text("${fixed(c[0] / 1000, 1)}", i * bw + bw / 2, bh + 10, size: 10, align: center, color: muted)
+            }
+          }
+        }
+      }
+      Sparkline { values: cpuH; min: 0; max: 100; color: cpu > 85 ? red : accent; area: true; thickness: 1.5; fill: width; height: 34 }
+      Row {
+        fill: width
+        Text { text: "${sys.count ?? "…"} processes"; fontSize: 11; color: muted; weight: 1 }
+        Text { text: "avg clock ${round(avgClock)}% of max"; fontSize: 11; color: muted }
+      }
+    }
+  }
+
+  component MemPanel() {
+    Column {
+      fill: width
+      gap: 6
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      Row {
+        fill: width
+        align: center
+        gap: 12
+        Box {
+          size: 56
+          align: center
+          Ring { size: 56; value: mem ?? 0; max: 100; thickness: 6; color: mem > 85 ? red : accent; track: alpha(foreground, 0.1); animate value: spring() }
+          Text { text: "${round(mem)}%"; fontSize: 14; fontWeight: 300; align: center }
+        }
+        Column {
+          weight: 1
+          gap: 6
+          Row {
+            fill: width
+            align: center
+            Text { text: "memory"; fontSize: 13; color: muted; weight: 1 }
+            Text { text: "${fmtBytes(sys.memUsed)} of ${fmtBytes(sys.memTotal)} · cache ${fmtBytes(sys.cached)}"; fontSize: 12; color: alpha(foreground, 0.8); maxLines: 1 }
+          }
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text { text: "swap"; fontSize: 11; color: muted }
+            Progress { value: swap ?? 0; weight: 1; height: 4; color: swap > 85 ? red : alpha(foreground, 0.7); track: alpha(foreground, 0.1); animate value: spring() }
+            Text { text: "${fmtBytes(sys.swapUsed)} / ${fmtBytes(sys.swapTotal)}"; fontSize: 11; color: alpha(foreground, 0.75); maxLines: 1 }
+          }
+          Sparkline { values: memH; min: 0; max: 100; color: mem > 85 ? red : green; area: true; thickness: 1.2; fill: width; height: 18 }
+        }
+      }
+    }
+  }
+
+  component NetPanel() {
+    Column {
+      weight: 1
+      gap: 4
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      Heading { label: "network" }
+      Row {
+        align: bottom
+        gap: 2
+        Text { text: "↓"; fontSize: 14; color: accent }
+        Text { text: down == null ? "…" : fmtBytes(down); fontSize: 22; fontWeight: 300; maxLines: 1 }
+        Text { text: "/s"; fontSize: 11; color: muted }
+      }
+      Row {
+        gap: 2
+        Text { text: "↑"; fontSize: 12; color: magenta }
+        Text { text: up == null ? "…" : "${fmtBytes(up)}/s"; fontSize: 12; color: alpha(foreground, 0.75); maxLines: 1 }
+      }
+      Box {
+        fill: width
+        height: 30
+        Sparkline { values: downH; min: 0; max: netPeak; color: accent; area: true; thickness: 1.5; fill: width; height: 30 }
+        Sparkline { values: upH; min: 0; max: netPeak; color: magenta; thickness: 1.2; fill: width; height: 30 }
+      }
+    }
+  }
+
+  component BatPanel() {
+    Column {
+      weight: 1
+      gap: 4
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      onTap: settings("battery")
+      Heading { label: "battery"; note: bat.charging ? "⚡ charging" : "" }
+      Row {
+        align: bottom
+        gap: 2
+        Text { text: "${bat.level ?? "…"}"; fontSize: 22; fontWeight: 300; maxLines: 1; color: (bat.level ?? 100) < 15 && !bat.charging ? red : foreground }
+        Text { text: "%"; fontSize: 11; color: muted }
+      }
+      Progress { value: bat.level ?? 0; fill: width; height: 4; color: bat.charging ? green : (bat.level ?? 100) < 15 ? red : accent; track: alpha(foreground, 0.1); animate value: spring() }
+      Row {
+        Stat { label: "watts"; value: pw.watts == null ? "—" : "${pw.watts > 0 ? "+" : ""}${fixed(pw.watts, 1)}"; tint: (pw.watts ?? 0) > 0 ? green : foreground; weight: 1 }
+        Stat { label: "temp"; value: bat.temp == null ? "—" : "${fixed(bat.temp, 1)}°"; tint: (bat.temp ?? 0) > 42 ? red : foreground; weight: 1 }
+      }
+    }
+  }
+
+  component DiskPanel() {
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      onTap: terminal("dua i /sdcard")
+      Text { text: "storage"; fontSize: 13; color: muted }
+      Progress { value: dPct ?? 0; weight: 1; height: 6; color: dPct > 90 ? red : accent; track: alpha(foreground, 0.1); animate value: spring() }
+      Text { text: "${fmtBytes(dFree)} free"; fontSize: 12; color: alpha(foreground, 0.8); maxLines: 1 }
+    }
+  }
+
+  component ProcPanel() {
+    Column {
+      fill: width
+      gap: 5
+      padding: 12
+      background: panel
+      radius: 16 * corners
+      onTap: terminal("btop")
+      Heading { label: "top processes"; note: "cpu · mem" }
+      for p in procs.take(4) {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Text { text: p.name; fontSize: 12; maxLines: 1; weight: 1 }
+          Progress { value: p.cpu; max: busiest; width: 60; height: 3; color: alpha(accent, 0.8); track: alpha(foreground, 0.06); animate value: spring() }
+          Text { text: "${fixed(p.cpu, 1)}%"; fontSize: 12; color: p.cpu > 85 ? red : accent; width: 46; align: end }
+          Text { text: fmtBytes(p.mem); fontSize: 11; color: muted; width: 42; align: end }
+        }
+      }
+    }
+  }
+
+
+  Column {
+    fill: true
+    scroll: true
+    gap: 8
+    Top { }
+    if wide {
+      Row {
+        fill: width
+        gap: 8
+        align: top
+        Column { weight: 1; gap: 8; CpuPanel { }; MemPanel { } }
+        Column {
+          weight: 1
+          gap: 8
+          Row { fill: width; gap: 8; align: top; NetPanel { }; BatPanel { } }
+          DiskPanel { }
+          ProcPanel { }
+        }
+      }
+    } else {
+      CpuPanel { }
+      MemPanel { }
+      Row { fill: width; gap: 8; align: top; NetPanel { }; BatPanel { } }
+      DiskPanel { }
+      ProcPanel { }
+    }
+  }
+}
