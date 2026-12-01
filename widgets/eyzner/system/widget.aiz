@@ -1,0 +1,59 @@
+widget "system" {
+  // VELIQEN system tile: this Linux's CPU load large and light, its recent history as a sparkline,
+  // and memory in use as a thin bar. Tap opens btop.
+  page: 1
+  order: 6
+  size: 2x2
+  minSize: 2x2
+  padding: 16
+  background: alpha(dark_background, 0.9)
+  meta { description: "VELIQEN system load: CPU % with a sparkline and memory in use on a dark rounded tile"; version: "1.0"; license: "MIT"; category: "system"; aiz: 10 }
+
+  requires { pacman: ["procps-ng", "gawk", "btop"] }
+
+  source sys = cmd("""
+    a=($(head -1 /proc/stat)); sleep 0.5; b=($(head -1 /proc/stat))
+    t=$(( (b[1]+b[2]+b[3]+b[4]+b[5]+b[6]+b[7]+b[8]) - (a[1]+a[2]+a[3]+a[4]+a[5]+a[6]+a[7]+a[8]) ))
+    i=$(( b[4]+b[5]-a[4]-a[5] ))
+    free -b | awk -v t=$t -v i=$i '/Mem:/ { c = 0; if (t > 0) c = (t - i) * 100 / t; printf "{\"cpu\":%.1f,\"used\":%d,\"total\":%d}\n", c, $3, $2 }'
+  """) every 3s json
+
+  let cpu = sys.cpu
+  let mem = sys.total ? sys.used / sys.total * 100 : null
+  let hist = history(cpu, 40) persist
+
+  onTap: terminal("btop")
+
+  Column {
+    fill: width
+    weight: 1
+    gap: 2
+    Row {
+      fill: width
+      align: center
+      gap: 8
+      Box { size: 10; radius: 5; background: accent }
+      Text { text: "cpu"; fontSize: 14; color: muted }
+      Spacer { weight: 1 }
+      Canvas {
+        width: 44
+        height: 12
+        for r in range(2) {
+          for c in range(5) {
+            circle(4 + c * 9, 3 + r * 6, 2, fill: alpha(foreground, 0.22))
+          }
+        }
+      }
+    }
+    Text { text: "${round(cpu)}%"; fontSize: 44; fontWeight: 300; maxLines: 1; color: cpu > 85 ? red : foreground }
+    Sparkline { values: hist; min: 0; max: 100; color: cpu > 85 ? red : accent; area: true; fill: width; weight: 1 }
+    Row {
+      fill: width
+      align: center
+      gap: 8
+      Text { text: "mem"; fontSize: 13; color: muted }
+      Progress { value: mem; weight: 1; height: 4; color: mem > 85 ? red : alpha(foreground, 0.75); track: alpha(foreground, 0.12); animate value: spring() }
+      Text { text: "${round(mem)}%"; fontSize: 13; color: alpha(foreground, 0.75) }
+    }
+  }
+}
