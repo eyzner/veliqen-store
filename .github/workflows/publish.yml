@@ -1,16 +1,20 @@
 name: publish
 
-# Builds the catalogs (index.json, apps.json, themes.json) and puts them with every file on GitHub Pages,
-# where launchers read them.
+# Builds the catalogs (index.json, apps.json, themes.json) and the stars and reviews (ratings.json, reviews/),
+# and puts them with every file on GitHub Pages, where launchers read them.
 on:
   push:
     branches: [main]
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * *'
+  # A review given, changed or removed: a comment in a "Review: <kind>:<id>" issue.
+  issue_comment:
+    types: [created, edited, deleted]
 
 permissions:
   contents: read
+  issues: read
   pages: write
   id-token: write
 
@@ -24,6 +28,7 @@ env:
 
 jobs:
   build:
+    if: "github.event_name != 'issue_comment' || (github.event.issue.pull_request == null && startsWith(github.event.issue.title, 'Review: '))"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +39,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - run: bash tools/build-site.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

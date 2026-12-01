@@ -57,3 +57,11 @@ The check (`.github/workflows/check.yml`) runs on every pull request: you publis
 themes are data only (theme.toml, colors.toml with `key = "#rrggbb"` lines, 1–8 pictures). When it passes the pull
 request is merged at once and the store publishes it within minutes; when it fails, a comment says what to fix.
 The store's owner can remove anything, block a login in `blocked.txt`, and handle reports (the `report` issue form).
+
+## Stars and reviews
+
+Anyone signed in to GitHub can rate an item from the launcher: one comment per person in the store's issue titled
+`Review: <kind>:<id>`, whose first line is the stars (`4/5`). The launcher writes and edits that comment itself.
+Each login counts once (its latest comment); the author's own, bots' and `blocked.txt` logins don't count.
+`publish` turns them into `ratings.json` and `reviews/` on every such comment. To remove an abusive review,
+delete its comment (or block the login).
