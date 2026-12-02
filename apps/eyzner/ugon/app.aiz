@@ -1,0 +1,1396 @@
+app "угон" {
+  meta { description: "Город на острове с видом сверху: угоняй машины и катера, стреляй, уходи от полиции, выполняй заказы"; version: "2.1"; license: "MIT"; category: "games"; aiz: 28 }
+  // Как устроено: город — сетка 14x14 кварталов (период P = 260, дорога R = 100 с тротуарами по 10).
+  // Свободно там, где точка лежит в полосе вертикальной или горизонтальной дороги, — так машины
+  // скользят вдоль стен. Трафик и пешеходы едут по своим полосам и на каждом перекрёстке выбирают
+  // поворот по hash. Полиция ведёт себя свободно: едет к перекрёстку на линии игрока, потом прямо на него.
+  // Джойстик — onTouch: где палец опустился, туда и тянем. Асфальт и разметку рисует Shader,
+  // кварталы, дома (с параллаксом крыш), машины и людей — Canvas.
+  title: ""
+  statusBar: false
+  edge: true
+  fps: 60
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs><clipPath id="t"><rect width="256" height="256" rx="56"/></clipPath></defs>
+    <g clip-path="url(#t)">
+      <rect width="256" height="256" fill="#2f6b3a"/>
+      <rect x="56" width="144" height="256" fill="#34373d"/>
+      <rect x="44" width="14" height="256" fill="#b3ada2"/>
+      <rect x="198" width="14" height="256" fill="#b3ada2"/>
+      <path d="M128 -10V266" stroke="#e8c547" stroke-width="9" stroke-dasharray="24 18"/>
+      <rect x="102" y="64" width="68" height="134" rx="20" fill="#000" fill-opacity="0.35"/>
+      <rect x="94" y="52" width="68" height="134" rx="20" fill="#e8453c"/>
+      <rect x="102" y="82" width="52" height="26" rx="7" fill="#1d2833"/>
+      <rect x="104" y="112" width="48" height="40" rx="9" fill="#f37a70"/>
+      <rect x="104" y="157" width="48" height="16" rx="6" fill="#1d2833"/>
+      <rect x="99" y="54" width="16" height="9" rx="4" fill="#fff3b0"/>
+      <rect x="141" y="54" width="16" height="9" rx="4" fill="#fff3b0"/>
+      <circle cx="30" cy="226" r="40" fill="#ff2a2a" fill-opacity="0.6"/>
+      <circle cx="226" cy="226" r="40" fill="#2a6bff" fill-opacity="0.6"/>
+      <path d="M214 22l9 19 21 3-15 15 4 21-19-10-19 10 4-21-15-15 21-3z" fill="#f2c230"/>
+    </g>
+  </svg>"""
+
+  state mode = "title"
+  state cash = 0 persist
+  state best = 0 persist
+  state gt = 0
+  state fingers = []
+  state firing = false
+  // игрок: позиция, курс (градусы, 0 — вверх, по часовой), скорость
+  state px = 1440
+  state py = 1305
+  state ph = 90
+  state pv = 0
+  state inCar = false
+  state ct = 2
+  state ccol = #e8453c
+  state chp = 80
+  state hp = 100
+  state camX = 1440
+  state camY = 1305
+  state zoom = 1
+  // трафик и пешеходы: {id, k: "car"/"ped", x, y, d (0..3), v, L (полоса), ...}
+  state movers = []
+  state parked = []
+  state cops = []
+  state bullets = []
+  state booms = []
+  state decals = []
+  state nextId = 1
+  state heat = 0
+  state seenAt = -100
+  state spawnAt = 0
+  state copSpawnAt = 0
+  state shotAt = -100
+  state bumpAt = -100
+  state bust = 0
+  state downAt = 0
+  state downWhy = ""
+  state msg = ""
+  state msgAt = -100
+  // оружие: номер в WPN и патроны к каждому (-1 — бесконечно)
+  state wpn = 0
+  state ammo = [-1, 0, 0, 0] persist
+  state armor = 0
+  state nitroAt = -100
+  // подобранные бонусы {id, t}: возвращаются через 45 с
+  state taken = []
+  // задание: {k: race/steal/hit, ...}
+  state job = null
+  state jobAt = -100
+
+  let W = screenWidth ?? 400
+  let H = screenHeight ?? 800
+  let TOP = max(screenTop ?? 0, 10)
+  let BOT = screenInset ?? 0
+  let P = 260
+  let R = 100
+  let HL = 50
+  let N = 14
+  let WW = 3740
+  let BS = 160
+  let DX = [0, 1, 0, -1]
+  let DY = [-1, 0, 1, 0]
+  let TYPES = [
+    {n: "седан", w: 20, l: 40, vmax: 250, acc: 240, hp: 100, val: 150},
+    {n: "хэтчбек", w: 19, l: 34, vmax: 230, acc: 260, hp: 85, val: 100},
+    {n: "спорткар", w: 21, l: 41, vmax: 340, acc: 340, hp: 80, val: 400},
+    {n: "фургон", w: 23, l: 50, vmax: 190, acc: 170, hp: 170, val: 200},
+    {n: "такси", w: 20, l: 40, vmax: 255, acc: 250, hp: 100, val: 120},
+    {n: "полиция", w: 21, l: 43, vmax: 310, acc: 300, hp: 130, val: 250},
+    {n: "спецназ", w: 24, l: 52, vmax: 280, acc: 260, hp: 260, val: 450},
+    {n: "лимузин", w: 22, l: 62, vmax: 220, acc: 190, hp: 150, val: 600},
+    {n: "пикап", w: 22, l: 46, vmax: 240, acc: 230, hp: 140, val: 180},
+    {n: "катер", w: 22, l: 50, vmax: 300, acc: 220, hp: 120, val: 0},
+    {n: "полицейский катер", w: 22, l: 48, vmax: 320, acc: 260, hp: 150, val: 0}
+  ]
+  // море: остров окружён пляжем шириной BE, дальше вода до SEA; с пирсов берут катера
+  let BE = 80
+  let SEA = 900
+  let PIERS = [
+    {x0: 1850, x1: 1890, y0: 3810, y1: 3890, bx: 1918, by: 3872, bh: 0},
+    {x0: 810, x1: 850, y0: -150, y1: -70, bx: 878, by: -132, bh: 180},
+    {x0: 3810, x1: 3890, y0: 1070, y1: 1110, bx: 3872, by: 1138, bh: 90},
+    {x0: -150, x1: -70, y0: 2630, y1: 2670, bx: -132, by: 2698, bh: 270}
+  ]
+  let BOATS = PIERS.map((q, i) => {id: 200000 + i, x: q.bx, y: q.by, h: q.bh, t: 9, c: [#e8453c, #f0a030, #3c7be8, #3cb371][i], hp: 120})
+  // пляжные зонтики и пальмы
+  let DECOR = range(70).map(n => [floor(hash(n, 21) * 4), -60 + hash(n, 22) * (WW + 120), -BE + 14 + hash(n, 23) * (BE - 28)].map(r => {
+    x: r[0] == 0 ? r[1] : (r[0] == 1 ? r[1] : (r[0] == 2 ? r[2] : WW - r[2])),
+    y: r[0] == 0 ? r[2] : (r[0] == 1 ? WW - r[2] : r[1]),
+    k: hash(n, 24) < 0.6 ? "u" : "p", c: [#e8453c, #f2c230, #3c7be8, #3cb371, #f2f2f2][floor(hash(n, 25) * 5)]
+  })[0])
+  let WPN = [
+    {n: "пистолет", s: "пист", rate: 0.2, dm: 34, sp: 820, life: 0.45, pel: 1, spr: 3, rk: false},
+    {n: "автомат", s: "авт", rate: 0.075, dm: 24, sp: 900, life: 0.45, pel: 1, spr: 9, rk: false},
+    {n: "дробовик", s: "дроб", rate: 0.65, dm: 30, sp: 720, life: 0.28, pel: 6, spr: 28, rk: false},
+    {n: "базука", s: "базука", rate: 1.1, dm: 0, sp: 460, life: 1.4, pel: 1, spr: 0, rk: true}
+  ]
+  let SHOP = [
+    {n: "автомат · 150 патронов", p: 150, w: 1, q: 150},
+    {n: "дробовик · 20 патронов", p: 200, w: 2, q: 20},
+    {n: "базука · 5 ракет", p: 400, w: 3, q: 5},
+    {n: "бронежилет", p: 120, w: -1, q: 100}
+  ]
+  let PAINTS = [#e8453c, #3c7be8, #f2f2f2, #2b2b2b, #3cb371, #f0a030, #8a4fd8, #9aa4ad]
+  let SHIRTS = [#e85d75, #4f9de8, #f2c94c, #6fcf97, #bb6bd9, #f2994a, #eeeeee, #333344]
+  let SKIN = [#f1c9a5, #d9a066, #a0703c, #6b4423]
+  // площадки на дороге: разборка (продать тачку), покраска (снять розыск и починить за $50),
+  // оружейная (на своих двоих) и доски заданий
+  let CHOPS = [{x: 830, y: 1740}, {x: 2910, y: 2780}]
+  let SPRAYS = [{x: 2000, y: 830}, {x: 1220, y: 2910}]
+  let AMMUS = [{x: 2390, y: 1480}, {x: 700, y: 570}]
+  let BOARDS = [{x: 1610, y: 2260}, {x: 2780, y: 570}, {x: 310, y: 2520}]
+  let HOME = [1960, 1865]
+  // бонусы на дорогах — места и виды из hash
+  let PK = ["hp", "hp", "hp", "armor", "armor", "cash", "cash", "cash", "uzi", "uzi", "shot", "rocket"]
+  let PKN = {hp: "аптечка", armor: "броня", cash: "деньги", uzi: "патроны к автомату", shot: "патроны к дробовику", rocket: "ракеты к базуке"}
+  let PICKS = range(56).map(n => {
+    id: n, v: hash(n, 13) < 0.5, k: PK[floor(hash(n, 14) * 12)],
+    a: floor(hash(n, 11) * (N + 1)) * P + HL + (hash(n, 15) < 0.5 ? -26 : 26),
+    b: floor(hash(n, 12) * N) * P + R + 25 + hash(n, 16) * 110
+  }).map(q => {id: q.id, k: q.k, x: q.v ? q.a : q.b, y: q.v ? q.b : q.a})
+
+  // Кварталы и дома: делаются один раз из hash.
+  let LOTS = [[[8, 8, 144, 144]], [[8, 8, 68, 144], [84, 8, 68, 144]], [[8, 8, 144, 68], [8, 84, 144, 68]], [[8, 8, 68, 68], [84, 8, 68, 68], [8, 84, 68, 68], [84, 84, 68, 68]]]
+  let ROOFS = [#8d8f94, #a39a8c, #6f7a86, #b0a796, #7b6f66, #5f6b73, #9c8f80, #c2b8a3]
+  let BLOCKS = range(N * N).map(n => {i: n % N, j: floor(n / N), k: hash(n % N, floor(n / N), 3)})
+  let BLD = flatten(BLOCKS.filter(b => b.k >= 0.2).map(b => LOTS[floor(hash(b.i, b.j, 5) * 4)].map((r, q) => {
+    x: b.i * P + R + r[0], y: b.j * P + R + r[1], w: r[2], h: r[3],
+    ht: 12 + hash(b.i, b.j, q, 9) * 26 + 50 * max(0, 1 - dist([b.i, b.j], [6.5, 6.5]) / 6.5),
+    c: ROOFS[floor(hash(b.i, b.j, q, 2) * 8)], ac: hash(b.i, b.j, q, 4)
+  }))).sortBy(b => b.ht)
+
+  let VW = W / 2 / zoom + 60
+  let VH = H / 2 / zoom + 60
+  let vBlocks = BLOCKS.filter(b => abs(b.i * P + R + 80 - camX) < VW + 100 && abs(b.j * P + R + 80 - camY) < VH + 100)
+  let vBld = BLD.filter(b => abs(b.x + b.w / 2 - camX) < VW + 90 && abs(b.y + b.h / 2 - camY) < VH + 90)
+  let vPeds = movers.filter(m => m.k == "ped" && abs(m.x - camX) < VW && abs(m.y - camY) < VH)
+  let vDec = decals.filter(d => abs(d.x - camX) < VW && abs(d.y - camY) < VH)
+  let vCars = (movers.filter(m => m.k == "car").map(m => {x: m.x, y: m.y, h: m.d * 90, t: m.t, c: m.c, hp: m.hp}) + parked
+    + cops.map(c => {x: c.x, y: c.y, h: c.h, t: c.t ?? 5, c: c.t == 6 ? #23272f : #f4f4f4, hp: c.hp})
+    + (inCar && mode != "title" ? [{x: px, y: py, h: ph, t: ct, c: ccol, hp: chp}] : [])).filter(c => abs(c.x - camX) < VW && abs(c.y - camY) < VH)
+
+  let stars = max(0, min(5, ceil(heat - 0.01)))
+  // джойстик: первый палец на Canvas
+  let stick = first(fingers)
+  let reach = stick == null ? 0 : dist([stick.x - stick.startX, stick.y - stick.startY])
+  let push = reach < 8 ? 0 : min(1, (reach - 8) / 50)
+  let sang = reach < 1 ? 0 : deg(atan2(stick.x - stick.startX, -(stick.y - stick.startY)))
+  // ближайшая машина, в которую можно сесть
+  let near = inCar || mode != "play" ? null : first(sortBy(
+    parked.filter(c => abs(c.x - px) < 64 && abs(c.y - py) < 64).map(c => merge(c, {src: "p", dd: dist([c.x, c.y], [px, py])}))
+    + movers.filter(m => m.k == "car" && abs(m.x - px) < 40 && abs(m.y - py) < 40).map(m => {id: m.id, x: m.x, y: m.y, h: m.d * 90, t: m.t, c: m.c, hp: m.hp, d: m.d, src: "m", dd: dist([m.x, m.y], [px, py])})
+    + cops.filter(c => abs(c.x - px) < 40 && abs(c.y - py) < 40).map(c => {id: c.id, x: c.x, y: c.y, h: c.h, t: c.t ?? 5, c: c.t == 6 ? #23272f : #f4f4f4, hp: c.hp, src: "c", dd: dist([c.x, c.y], [px, py])}),
+    c => c.dd).filter(c => c.dd < (c.t >= 9 ? 62 : 38)))
+  let shown = gt - msgAt < 2.5
+  let nit = gt - nitroAt < 1.6
+  let boat = inCar && (ct == 9 || ct == 10)
+  // где сойти на берег с катера: ближайшая точка пляжа или пирса
+  let landP = !boat ? null : first(sortBy([[clamp(px, 10 - BE, WW + BE - 10), clamp(py, 10 - BE, WW + BE - 10)]] + PIERS.map(q => [clamp(px, q.x0 + 5, q.x1 - 5), clamp(py, q.y0 + 5, q.y1 - 5)]), q => dist(q, [px, py])))
+  let canLand = landP != null && dist(landP, [px, py]) < 65
+  let vDecor = DECOR.filter(d => abs(d.x - camX) < VW + 20 && abs(d.y - camY) < VH + 20)
+  let vPicks = PICKS.filter(q => abs(q.x - camX) < VW && abs(q.y - camY) < VH && !any(taken, t => t.id == q.id && gt - t.t < 45))
+  let atShop = mode == "play" && !inCar && any(AMMUS, q => dist([q.x, q.y], [px, py]) < 40)
+  // куда ведёт задание
+  let jtid = job == null ? -1 : (job.tid ?? -1)
+  let jt = job == null ? null : (job.pts != null ? (job.need == "boat" && !boat ? first(sortBy(PIERS.map(q => [q.bx, q.by]), q => dist(q, [px, py]))) : job.pts[job.step])
+    : (job.k == "steal" ? (inCar && ct == job.tt ? [job.tx, job.ty] : [parked.find(c => c.id == job.tid)].map(c => c == null ? null : [c.x, c.y])[0])
+    : (job.k == "hit" ? [movers.find(m => m.id == job.tid)].map(m => m == null ? null : [m.x, m.y])[0] : null)))
+  let jtxt = job == null ? "" : (job.need == "boat" && !boat ? "возьми катер у пирса" : (job.k == "race" ? "гонка ${job.step}/4" : (job.k == "searace" ? "морская гонка ${job.step}/4"
+    : (job.k == "taxi" ? (job.step == 0 ? "такси: забери пассажира" : "такси: вези пассажира") : (job.k == "smuggle" ? (job.step == 0 ? "контрабанда: к бую" : "контрабанда: к пирсу")
+    : (job.k == "steal" ? (inCar && ct == job.tt ? "вези к заказчику" : "угони: ${TYPES[job.tt].n}") : (job.k == "hit" ? "цель: чёрный лимузин"
+    : (job.k == "escape" ? "уйди от погони" : (job.cops ? "копы ${job.n}/${job.need}" : "разгром ${job.n}/${job.need}"))))))))) + " · ${max(0, ceil(job.until - gt))} с"
+  let MS = 118
+  let MM = 600
+  let MSC = MS / (WW + 2 * MM)
+
+  every frame {
+    if true {
+      gt = gt + dt
+      let alive = mode == "play"
+      let st = max(0, min(5, ceil(heat - 0.01)))
+
+      // ---------- игрок
+      if alive {
+        if inCar {
+          let CT = TYPES[ct]
+          let diff = ((sang - ph + 540) % 360) - 180
+          let rate = 80 + 200 * min(1, abs(pv) / 100)
+          ph = (ph + clamp(push > 0 ? diff : 0, -rate * dt, rate * dt) + 360) % 360
+          let tgt = nit ? CT.vmax * 1.55 * (push > 0 ? max(0.4, cos(rad(diff))) : 1) : push * CT.vmax * max(0.2, cos(rad(diff)))
+          pv = pv < tgt ? min(tgt, pv + CT.acc * (nit ? 2.6 : 1) * dt) : max(tgt, pv - (push > 0 ? 420 : 170) * dt)
+          let nx = px + sin(rad(ph)) * pv * dt
+          let ny = py - cos(rad(ph)) * pv * dt
+          let okXY = boat ? (nx > -SEA && ny > -SEA && nx < WW + SEA && ny < WW + SEA && (nx < -BE - 8 || ny < -BE - 8 || nx > WW + BE + 8 || ny > WW + BE + 8)) : ((nx % P >= 14 && nx % P <= R - 14 || ny % P >= 14 && ny % P <= R - 14) && nx > 14 && ny > 14 && nx < WW - 14 && ny < WW - 14 || (nx > 14 - BE && ny > 14 - BE && nx < WW + BE - 14 && ny < WW + BE - 14 && (nx < 14 || ny < 14 || nx > WW - 14 || ny > WW - 14)))
+          let okX = boat ? (nx > -SEA && py > -SEA && nx < WW + SEA && py < WW + SEA && (nx < -BE - 8 || py < -BE - 8 || nx > WW + BE + 8 || py > WW + BE + 8)) : ((nx % P >= 14 && nx % P <= R - 14 || py % P >= 14 && py % P <= R - 14) && nx > 14 && nx < WW - 14 || (nx > 14 - BE && py > 14 - BE && nx < WW + BE - 14 && py < WW + BE - 14 && (nx < 14 || py < 14 || nx > WW - 14 || py > WW - 14)))
+          let okY = boat ? (px > -SEA && ny > -SEA && px < WW + SEA && ny < WW + SEA && (px < -BE - 8 || ny < -BE - 8 || px > WW + BE + 8 || ny > WW + BE + 8)) : ((px % P >= 14 && px % P <= R - 14 || ny % P >= 14 && ny % P <= R - 14) && ny > 14 && ny < WW - 14 || (px > 14 - BE && ny > 14 - BE && px < WW + BE - 14 && ny < WW + BE - 14 && (px < 14 || ny < 14 || px > WW - 14 || ny > WW - 14)))
+          if okXY {
+            px = nx
+            py = ny
+          } else if okX {
+            px = nx
+            pv = pv * (1 - 2.5 * dt)
+          } else if okY {
+            py = ny
+            pv = pv * (1 - 2.5 * dt)
+          } else {
+            if abs(pv) > 110 { chp = chp - (abs(pv) - 100) * 0.12 }
+            pv = -pv * 0.3
+          }
+        } else {
+          if push > 0 { ph = sang }
+          let sp = push * 105
+          let fx = px + sin(rad(ph)) * sp * dt
+          let fy = py - cos(rad(ph)) * sp * dt
+          let fXY = (fx % P >= 5 && fx % P <= R - 5 || fy % P >= 5 && fy % P <= R - 5) && fx > 5 && fy > 5 && fx < WW - 5 && fy < WW - 5 || (fx > 5 - BE && fy > 5 - BE && fx < WW + BE - 5 && fy < WW + BE - 5 && (fx < 5 || fy < 5 || fx > WW - 5 || fy > WW - 5)) || any(PIERS, q => fx >= q.x0 && fx <= q.x1 && fy >= q.y0 && fy <= q.y1)
+          let fX = (fx % P >= 5 && fx % P <= R - 5 || py % P >= 5 && py % P <= R - 5) && fx > 5 && fx < WW - 5 || (fx > 5 - BE && py > 5 - BE && fx < WW + BE - 5 && py < WW + BE - 5 && (fx < 5 || py < 5 || fx > WW - 5 || py > WW - 5)) || any(PIERS, q => fx >= q.x0 && fx <= q.x1 && py >= q.y0 && py <= q.y1)
+          let fY = (px % P >= 5 && px % P <= R - 5 || fy % P >= 5 && fy % P <= R - 5) && fy > 5 && fy < WW - 5 || (px > 5 - BE && fy > 5 - BE && px < WW + BE - 5 && fy < WW + BE - 5 && (px < 5 || fy < 5 || px > WW - 5 || fy > WW - 5)) || any(PIERS, q => px >= q.x0 && px <= q.x1 && fy >= q.y0 && fy <= q.y1)
+          if fXY {
+            px = fx
+            py = fy
+          } else if fX {
+            px = fx
+          } else if fY {
+            py = fy
+          }
+          pv = sp
+        }
+
+        // стрельба: из машины — вперёд, пешком — в ближайшую цель (полиция и цель заказа в приоритете)
+        if ammo[wpn] == 0 { wpn = 0 }
+        let WP = WPN[wpn]
+        if firing && gt - shotAt > WP.rate {
+          let tg = inCar ? null : first(sortBy((cops.map(c => [c.x, c.y, 0]) + movers.map(m => [m.x, m.y, m.id == jtid ? 0 : 160])).filter(q => dist([q[0], q[1]], [px, py]) < (WP.rk ? 380 : 280)), q => dist([q[0], q[1]], [px, py]) + q[2]))
+          let aim = tg == null ? ph : deg(atan2(tg[0] - px, -(tg[1] - py)))
+          if !inCar { ph = aim }
+          let bv = WP.sp + (inCar ? max(0, pv) : 0)
+          let s0 = random(1000000)
+          let nb = bullets + range(WP.pel).map(k => [{a: rad(aim + (WP.pel > 1 ? (k / (WP.pel - 1) - 0.5) * WP.spr : (hash(s0, k) - 0.5) * WP.spr)), f: WP.pel > 1 ? 0.85 + hash(s0, k, 2) * 0.3 : 1}]
+            .map(q => {x: px + sin(q.a) * (inCar ? 26 : 10), y: py - cos(q.a) * (inCar ? 26 : 10), vx: sin(q.a) * bv * q.f, vy: -cos(q.a) * bv * q.f, life: WP.life, o: "p", dm: WP.dm, rk: WP.rk})[0])
+          bullets = drop(nb, max(0, len(nb) - 60))
+          shotAt = gt
+          if ammo[wpn] > 0 { ammo = set(ammo, wpn, ammo[wpn] - 1) }
+          if WP.pel > 1 || WP.rk { haptic("light") }
+        }
+
+        // камера смотрит вперёд по ходу
+        let lead = inCar ? 0.45 : 0.2
+        let kc = 1 - pow(0.02, dt)
+        camX = lerp(camX, px + sin(rad(ph)) * pv * lead, kc)
+        camY = lerp(camY, py - cos(rad(ph)) * pv * lead, kc)
+        zoom = lerp(zoom, inCar ? clamp(1.05 - abs(pv) / 800, 0.68, 1.05) : 1.15, 1 - pow(0.3, dt))
+      } else if mode == "title" {
+        camX = HOME[0] + sin(gt * 0.12) * 260
+        camY = HOME[1] + cos(gt * 0.09) * 260
+        zoom = 0.9
+      }
+
+      // ---------- пули
+      let moved = bullets.map(b => merge(b, {x: b.x + b.vx * dt, y: b.y + b.vy * dt, life: b.life - dt}))
+      // ракета взрывается о стену, в конце пути или рядом с целью
+      let blasts = moved.filter(b => b.rk && (b.life <= 0 || !((b.x < 0 || b.y < 0 || b.x > WW || b.y > WW || b.x % P < R || b.y % P < R) && b.x > -SEA && b.y > -SEA && b.x < WW + SEA && b.y < WW + SEA)
+        || any(movers, m => dist([m.x, m.y], [b.x, b.y]) < (m.k == "car" ? 22 : 13)) || any(cops, c => dist([c.x, c.y], [b.x, b.y]) < 24) || any(parked, c => dist([c.x, c.y], [b.x, b.y]) < 22)))
+      bullets = moved.filter(b => b.life > 0 && (b.x < 0 || b.y < 0 || b.x > WW || b.y > WW || b.x % P < R || b.y % P < R) && b.x > -SEA && b.y > -SEA && b.x < WW + SEA && b.y < WW + SEA && !(b.rk && any(blasts, q => q.x == b.x && q.y == b.y)))
+      let hitP = alive ? count(bullets, b => b.o == "c" && dist([b.x, b.y], [px, py]) < (inCar ? 18 : 11)) : 0
+      if hitP > 0 {
+        if inCar {
+          chp = chp - 5 * hitP
+        } else {
+          let ab1 = min(armor, 7 * hitP * 0.75)
+          armor = armor - ab1
+          hp = hp - 7 * hitP + ab1
+        }
+      }
+      let pb = bullets.filter(b => b.o == "p" && !b.rk)
+      let hitM = pb.map(b => [movers.find(m => dist([m.x, m.y], [b.x, b.y]) < (m.k == "car" ? 17 : 10))].map(m => m == null ? null : {id: m.id, dm: b.dm})[0]).filter(h => h != null)
+      let hitC = pb.map(b => [cops.find(c => dist([c.x, c.y], [b.x, b.y]) < 18)].map(c => c == null ? null : {id: c.id, dm: b.dm})[0]).filter(h => h != null)
+      let hitK = pb.map(b => [parked.find(c => dist([c.x, c.y], [b.x, b.y]) < 17)].map(c => c == null ? null : {id: c.id, dm: b.dm})[0]).filter(h => h != null)
+      if len(hitM) > 0 {
+        movers = movers.map(m => !any(hitM, h => h.id == m.id) ? m : merge(m, {hp: m.hp - sum(hitM.filter(h => h.id == m.id), h => h.dm)}))
+      }
+      if len(hitC) > 0 {
+        cops = cops.map(c => !any(hitC, h => h.id == c.id) ? c : merge(c, {hp: c.hp - 0.6 * sum(hitC.filter(h => h.id == c.id), h => h.dm)}))
+        heat = min(5, max(heat, 1) + 0.15 * len(hitC))
+      }
+      if len(hitK) > 0 {
+        parked = parked.map(c => !any(hitK, h => h.id == c.id) ? c : merge(c, {hp: c.hp - sum(hitK.filter(h => h.id == c.id), h => h.dm)}))
+      }
+      if hitP + len(hitM) + len(hitC) + len(hitK) > 0 {
+        bullets = bullets.filter(b => b.o == "c" ? !(alive && dist([b.x, b.y], [px, py]) < (inCar ? 18 : 11)) : b.rk || !any(movers, m => dist([m.x, m.y], [b.x, b.y]) < (m.k == "car" ? 17 : 10)) && !any(cops, c => dist([c.x, c.y], [b.x, b.y]) < 18) && !any(parked, c => dist([c.x, c.y], [b.x, b.y]) < 17))
+      }
+      // взрывы ракет: всё рядом горит, машины рвутся дальше цепочкой
+      if len(blasts) > 0 {
+        booms = booms + blasts.map(b => {x: b.x, y: b.y, t: gt})
+        movers = movers.map(m => [count(blasts, b => dist([b.x, b.y], [m.x, m.y]) < 90)].map(n => n == 0 ? (m.k == "ped" && any(blasts, b => dist([b.x, b.y], [m.x, m.y]) < 320) ? merge(m, {flee: gt + 6}) : m) : merge(m, {hp: m.hp - 160 * n}))[0])
+        cops = cops.map(c => [count(blasts, b => dist([b.x, b.y], [c.x, c.y]) < 90)].map(n => n == 0 ? c : merge(c, {hp: c.hp - 160 * n}))[0])
+        parked = parked.map(c => [count(blasts, b => dist([b.x, b.y], [c.x, c.y]) < 90)].map(n => n == 0 ? c : merge(c, {hp: c.hp - 160 * n}))[0])
+        let nb3 = alive ? count(blasts, b => dist([b.x, b.y], [px, py]) < 90) : 0
+        if nb3 > 0 {
+          if inCar {
+            chp = chp - 40 * nb3
+          } else {
+            let ab3 = min(armor, 55 * nb3 * 0.75)
+            armor = armor - ab3
+            hp = hp - 55 * nb3 + ab3
+          }
+        }
+        if alive { heat = min(5, max(heat, 1) + 0.4 * len(blasts)) }
+        haptic("strong")
+      }
+
+      // ---------- давим пешеходов
+      if alive && inCar && abs(pv) > 45 {
+        movers = movers.map(m => m.k == "ped" && dist([m.x, m.y], [px, py]) < 18 ? merge(m, {hp: 0}) : m)
+      }
+
+      // ---------- столкновения машины игрока
+      if alive && inCar {
+        let bm = movers.filter(m => m.k == "car" && dist([m.x, m.y], [px, py]) < 28)
+        let bc = cops.filter(c => dist([c.x, c.y], [px, py]) < 30)
+        let bk = parked.filter(c => dist([c.x, c.y], [px, py]) < 28)
+        if len(bm) + len(bc) + len(bk) > 0 {
+          let o = first(bm + bc + bk)
+          let dd = max(1, dist([o.x, o.y], [px, py]))
+          let qx = px + (px - o.x) / dd * (29 - dd)
+          let qy = py + (py - o.y) / dd * (29 - dd)
+          if boat ? (qx > -SEA && qy > -SEA && qx < WW + SEA && qy < WW + SEA && (qx < -BE - 8 || qy < -BE - 8 || qx > WW + BE + 8 || qy > WW + BE + 8)) : ((qx % P >= 14 && qx % P <= R - 14 || qy % P >= 14 && qy % P <= R - 14) && qx > 14 && qy > 14 && qx < WW - 14 && qy < WW - 14 || (qx > 14 - BE && qy > 14 - BE && qx < WW + BE - 14 && qy < WW + BE - 14 && (qx < 14 || qy < 14 || qx > WW - 14 || qy > WW - 14))) {
+            px = qx
+            py = qy
+          }
+          let imp = abs(pv)
+          if imp > 50 {
+            chp = chp - imp * 0.05
+            movers = movers.map(m => any(bm, b => b.id == m.id) ? merge(m, {hp: m.hp - imp * 0.3, v: 0}) : m)
+            cops = cops.map(c => any(bc, b => b.id == c.id) ? merge(c, {hp: c.hp - imp * 0.15}) : c)
+            parked = parked.map(c => any(bk, b => b.id == c.id) ? merge(c, {hp: c.hp - imp * 0.3}) : c)
+            if len(bc) > 0 && gt - bumpAt > 1 {
+              heat = min(5, max(heat, 1) + 0.4)
+              bumpAt = gt
+            }
+          }
+          pv = -pv * 0.25
+        }
+      }
+
+      // ---------- трафик и пешеходы
+      let obst = movers.map(o => [o.x, o.y]) + cops.map(o => [o.x, o.y]) + parked.map(o => [o.x, o.y]) + (mode == "title" ? [] : [[px, py]])
+      let loud = gt - shotAt < 0.25
+      movers = movers
+        .map(m => merge(m, {v: m.k == "ped" ? (gt < m.flee ? 80 : m.walk) : (any(obst, o => (o[0] - m.x) * DX[m.d] + (o[1] - m.y) * DY[m.d] > 5 && (o[0] - m.x) * DX[m.d] + (o[1] - m.y) * DY[m.d] < 48 && abs((o[0] - m.x) * DY[m.d] - (o[1] - m.y) * DX[m.d]) < 13) ? max(0, m.v - 500 * dt) : min(m.cruise, m.v + 160 * dt))}))
+        .map(m => merge(m, {hor: m.d % 2 == 1, a0: m.d % 2 == 1 ? m.x : m.y, sg: m.d == 1 || m.d == 2 ? 1 : -1}))
+        .map(m => merge(m, {a1: m.a0 + m.sg * m.v * dt}))
+        .map(m => merge(m, {cr: floor((m.a1 - HL) / P) != floor((m.a0 - HL) / P), kk: floor((max(m.a0, m.a1) - HL) / P), mm: round(((m.hor ? m.y : m.x) - HL) / P)}))
+        .map(m => !m.cr ? m : merge(m, {xi: m.hor ? m.kk : m.mm, yi: m.hor ? m.mm : m.kk}))
+        .map(m => !m.cr ? m : merge(m, {ops: [m.d, m.d, (m.d + 1) % 4, (m.d + 3) % 4].filter(nd => nd == 0 ? m.yi > 0 : (nd == 1 ? m.xi < N : (nd == 2 ? m.yi < N : m.xi > 0)))}))
+        .map(m => !m.cr ? m : merge(m, {nd: len(m.ops) == 0 ? (m.d + 2) % 4 : m.ops[floor(hash(m.id, m.xi, m.yi, m.n) * len(m.ops))]}))
+        .map(m => !m.cr ? merge(m, {x: m.hor ? m.a1 : m.x, y: m.hor ? m.y : m.a1}) : merge(m, {
+          x: m.nd % 2 == 0 ? m.xi * P + HL + m.L * (m.nd == 0 ? 1 : -1) : (m.hor ? m.a1 : m.x),
+          y: m.nd % 2 == 1 ? m.yi * P + HL + m.L * (m.nd == 1 ? 1 : -1) : (m.hor ? m.y : m.a1),
+          d: m.nd, n: m.n + 1
+        }))
+        .map(m => m.k == "ped" && loud && dist([m.x, m.y], [px, py]) < 280 ? merge(m, {flee: gt + 5}) : m)
+        .filter(m => abs(m.x - camX) + abs(m.y - camY) < 1400 || m.id == jtid)
+
+      // ---------- полиция
+      let pci = clamp(round((px - HL) / P), 0, N)
+      let pcj = clamp(round((py - HL) / P), 0, N)
+      let pinC = px % P < R
+      let pinR = py % P < R
+      let chase = alive && st > 0
+      let cm = cops
+        .map(c => merge(c, {inC: c.x % P < R, inR: c.y % P < R, ci: floor(c.x / P), rj: floor(c.y / P)}))
+        .map(c => merge(c, {wp: !chase ? [c.x + sin(rad(c.h)) * 200, c.y - cos(rad(c.h)) * 200] : c.t == 10 ? [px, py] : ((c.inC && pinC && floor(px / P) == c.ci) || (c.inR && pinR && floor(py / P) == c.rj) || dist([c.x, c.y], [px, py]) < 60 ? [px, py] : (c.inC && c.inR ? (c.rj != pcj ? [c.ci * P + HL, pcj * P + HL] : [pci * P + HL, c.rj * P + HL]) : (c.inC ? [c.ci * P + HL, pcj * P + HL] : (c.inR ? [pci * P + HL, c.rj * P + HL] : [px, py]))))}))
+        .map(c => merge(c, {df: ((deg(atan2(c.wp[0] - c.x, -(c.wp[1] - c.y))) - c.h + 540) % 360) - 180}))
+        .map(c => merge(c, {h: (c.h + clamp(c.df, -230 * dt, 230 * dt) + 360) % 360, tv: (chase ? 250 + st * 12 : 70) * (abs(c.df) > 80 ? 0.35 : 1) * (chase && dist([c.x, c.y], [px, py]) < 80 ? 0.5 : 1)}))
+        .map(c => merge(c, {v: c.v < c.tv ? min(c.tv, c.v + 300 * dt) : max(c.tv, c.v - 450 * dt)}))
+        .map(c => merge(c, {nx: c.x + sin(rad(c.h)) * c.v * dt, ny: c.y - cos(rad(c.h)) * c.v * dt}))
+      let rams = alive ? count(cm, c => c.v > 90 && dist([c.nx, c.ny], [px, py]) < (inCar ? 30 : 16)) : 0
+      if rams > 0 {
+        if inCar {
+          chp = chp - 3 * rams
+          pv = pv * 0.7
+        } else {
+          let ab2 = min(armor, 6 * rams * 0.75)
+          armor = armor - ab2
+          hp = hp - 6 * rams + ab2
+        }
+      }
+      cops = cm.map(c => alive && dist([c.nx, c.ny], [px, py]) < (inCar ? 30 : 16) ? merge(c, {v: -abs(c.v) * 0.3})
+        : (c.t == 10 ? ((c.nx > -SEA && c.ny > -SEA && c.nx < WW + SEA && c.ny < WW + SEA && (c.nx < -BE - 8 || c.ny < -BE - 8 || c.nx > WW + BE + 8 || c.ny > WW + BE + 8)) ? merge(c, {x: c.nx, y: c.ny}) : ((c.nx > -SEA && c.y > -SEA && c.nx < WW + SEA && c.y < WW + SEA && (c.nx < -BE - 8 || c.y < -BE - 8 || c.nx > WW + BE + 8 || c.y > WW + BE + 8)) ? merge(c, {x: c.nx, v: c.v * 0.97}) : ((c.x > -SEA && c.ny > -SEA && c.x < WW + SEA && c.ny < WW + SEA && (c.x < -BE - 8 || c.ny < -BE - 8 || c.x > WW + BE + 8 || c.ny > WW + BE + 8)) ? merge(c, {y: c.ny, v: c.v * 0.97}) : merge(c, {v: -c.v * 0.3}))))
+        : ((c.nx % P >= 14 && c.nx % P <= R - 14 || c.ny % P >= 14 && c.ny % P <= R - 14) && c.nx > 14 && c.ny > 14 && c.nx < WW - 14 && c.ny < WW - 14 || (c.nx > 14 - BE && c.ny > 14 - BE && c.nx < WW + BE - 14 && c.ny < WW + BE - 14 && (c.nx < 14 || c.ny < 14 || c.nx > WW - 14 || c.ny > WW - 14)) ? merge(c, {x: c.nx, y: c.ny})
+        : ((c.nx % P >= 14 && c.nx % P <= R - 14 || c.y % P >= 14 && c.y % P <= R - 14) && c.nx > 14 && c.nx < WW - 14 || (c.nx > 14 - BE && c.y > 14 - BE && c.nx < WW + BE - 14 && c.y < WW + BE - 14 && (c.nx < 14 || c.y < 14 || c.nx > WW - 14 || c.y > WW - 14)) ? merge(c, {x: c.nx, v: c.v * 0.97})
+        : ((c.x % P >= 14 && c.x % P <= R - 14 || c.ny % P >= 14 && c.ny % P <= R - 14) && c.ny > 14 && c.ny < WW - 14 || (c.x > 14 - BE && c.ny > 14 - BE && c.x < WW + BE - 14 && c.ny < WW + BE - 14 && (c.x < 14 || c.ny < 14 || c.x > WW - 14 || c.ny > WW - 14)) ? merge(c, {y: c.ny, v: c.v * 0.97})
+        : merge(c, {v: -c.v * 0.3}))))))
+        .filter(c => abs(c.x - px) + abs(c.y - py) < 1600 && (chase || abs(c.x - camX) < VW + 40 && abs(c.y - camY) < VH + 40))
+
+      // полиция стреляет с трёх звёзд
+      if chase && st >= 3 {
+        let shooters = cops.filter(c => gt - c.sa > 1.3 && dist([c.x, c.y], [px, py]) < 300)
+        if len(shooters) > 0 {
+          let nb2 = bullets + shooters.map(c => [atan2(px - c.x, -(py - c.y)) + (hash(c.id, floor(gt * 10)) - 0.5) * 0.3].map(a => {x: c.x + sin(a) * 22, y: c.y - cos(a) * 22, vx: sin(a) * 520, vy: -cos(a) * 520, life: 0.8, o: "c"})[0])
+          bullets = drop(nb2, max(0, len(nb2) - 40))
+          cops = cops.map(c => any(shooters, s => s.id == c.id) ? merge(c, {sa: gt}) : c)
+        }
+      }
+
+      // ---------- смерти и взрывы
+      let deadPeds = movers.filter(m => m.k == "ped" && m.hp <= 0)
+      if len(deadPeds) > 0 {
+        let nd1 = decals + deadPeds.map(m => {k: "blood", x: m.x, y: m.y, h: m.d * 90 + hash(m.id) * 80, t: gt, c: m.c, s: m.s})
+        decals = drop(nd1, max(0, len(nd1) - 30))
+        if alive {
+          cash = cash + 12 * len(deadPeds)
+          heat = min(5, heat + 0.6 * len(deadPeds))
+        }
+        movers = movers.filter(m => m.k == "car" || m.hp > 0)
+      }
+      let me = alive && inCar && chp <= 0
+      let deadCars = movers.filter(m => m.k == "car" && m.hp <= 0).map(m => {x: m.x, y: m.y, h: m.d * 90, cop: false})
+        + cops.filter(c => c.hp <= 0).map(c => {x: c.x, y: c.y, h: c.h, cop: true})
+        + parked.filter(c => c.hp <= 0).map(c => {x: c.x, y: c.y, h: c.h, cop: false})
+        + (me ? [{x: px, y: py, h: ph, cop: false}] : [])
+      if len(deadCars) > 0 {
+        movers = movers.filter(m => m.hp > 0)
+        cops = cops.filter(c => c.hp > 0)
+        parked = parked.filter(c => c.hp > 0)
+        if me {
+          inCar = false
+          pv = 0
+          msg = "машина взорвалась"
+          msgAt = gt
+        }
+        booms = booms + deadCars.map(b => {x: b.x, y: b.y, t: gt})
+        let nd2 = decals + deadCars.map(b => {k: "wreck", x: b.x, y: b.y, h: b.h, t: gt})
+        decals = drop(nd2, max(0, len(nd2) - 30))
+        let nCops = count(deadCars, b => b.cop)
+        if alive && job != null && job.k == "rampage" {
+          job = merge(job, {n: job.n + (job.cops ? nCops : len(deadCars) - nCops - (me ? 1 : 0))})
+        }
+        if alive {
+          cash = cash + 25 * (len(deadCars) - nCops - (me ? 1 : 0)) + 80 * nCops
+          heat = min(5, heat + 0.3 * (len(deadCars) - nCops) + 1.2 * nCops)
+        }
+        // взрывная волна: люди гибнут, машины горят, рядом — больно
+        movers = movers.map(m => [count(deadCars, b => dist([b.x, b.y], [m.x, m.y]) < 75)].map(n => n == 0 ? (m.k == "ped" && any(deadCars, b => dist([b.x, b.y], [m.x, m.y]) < 300) ? merge(m, {flee: gt + 6}) : m) : merge(m, {hp: m.hp - (m.k == "car" ? 60 : 100) * n}))[0])
+        cops = cops.map(c => [count(deadCars, b => dist([b.x, b.y], [c.x, c.y]) < 75)].map(n => n == 0 ? c : merge(c, {hp: c.hp - 60 * n}))[0])
+        parked = parked.map(c => [count(deadCars, b => dist([b.x, b.y], [c.x, c.y]) < 75)].map(n => n == 0 ? c : merge(c, {hp: c.hp - 60 * n}))[0])
+        let nme = alive ? count(deadCars, b => dist([b.x, b.y], [px, py]) < 75) : 0
+        if nme > 0 {
+          if inCar {
+            chp = chp - 45 * nme
+          } else {
+            let ab4 = min(armor, 50 * nme * 0.75)
+            armor = armor - ab4
+            hp = hp - 50 * nme + ab4
+          }
+        }
+        if alive && any(deadCars, b => dist([b.x, b.y], [px, py]) < 260) { haptic("strong") }
+      }
+      booms = booms.filter(b => gt - b.t < 1)
+
+      // ---------- появление трафика и пешеходов
+      if gt > spawnAt {
+        let ncar = count(movers, m => m.k == "car")
+        let kind = ncar < 18 ? "car" : (len(movers) - ncar < 24 ? "ped" : "")
+        if kind != "" {
+          let sxi = clamp(round((camX - HL) / P) + random(-2, 2), 0, N)
+          let syi = clamp(round((camY - HL) / P) + random(-3, 3), 0, N)
+          let sd = random(4)
+          let d2 = (sd == 0 && syi == 0) || (sd == 2 && syi == N) || (sd == 1 && sxi == N) || (sd == 3 && sxi == 0) ? (sd + 2) % 4 : sd
+          let LL = kind == "car" ? 14 : 45
+          let off = random(60, 190)
+          let qx = d2 % 2 == 0 ? sxi * P + HL + LL * (d2 == 0 ? 1 : -1) : sxi * P + HL + DX[d2] * off
+          let qy = d2 % 2 == 1 ? syi * P + HL + LL * (d2 == 1 ? 1 : -1) : syi * P + HL + DY[d2] * off
+          let okq = qx > 0 && qy > 0 && qx < WW && qy < WW && (abs(qx - camX) > VW || abs(qy - camY) > VH || gt < 1.5) && dist([qx, qy], [px, py]) > 120 && !any(movers, m => dist([m.x, m.y], [qx, qy]) < 45)
+          if okq {
+            let tt = [0, 0, 0, 1, 1, 2, 3, 4, 8, 8, 7][random(11)]
+            movers = movers + [kind == "car"
+              ? {id: nextId, k: "car", x: qx, y: qy, d: d2, v: 0, cruise: random(90, 150), t: tt, c: tt == 4 ? #f2c230 : PAINTS[random(8)], hp: TYPES[tt].hp, n: 0, L: 14, flee: 0}
+              : {id: nextId, k: "ped", x: qx, y: qy, d: d2, v: 0, walk: random(20, 34), c: SHIRTS[random(8)], s: SKIN[random(4)], hp: 1, n: 0, L: 45, flee: 0}]
+            nextId = nextId + 1
+          }
+        }
+        spawnAt = gt + 0.12
+      }
+
+      // ---------- появление полиции
+      let want = [0, 1, 2, 3, 5, 6][st]
+      if chase && len(cops) < want && gt > copSpawnAt {
+        let cxi = clamp(pci + random(-3, 3), 0, N)
+        let cyi = clamp(pcj + random(-4, 4), 0, N)
+        let ccx = cxi * P + HL
+        let ccy = cyi * P + HL
+        if (abs(ccx - camX) > VW || abs(ccy - camY) > VH) && dist([ccx, ccy], [px, py]) > 350 {
+          // с четырёх звёзд едет спецназ: бронированный фургон
+          let swat = st >= 4 && random() < (st == 5 ? 0.6 : 0.35)
+          cops = cops + [{id: nextId, x: ccx, y: ccy, h: random(4) * 90, v: 0, hp: swat ? 260 : 100, sa: gt, t: swat ? 6 : 5}]
+          nextId = nextId + 1
+          copSpawnAt = gt + 1.2
+        }
+      }
+      // в море за тобой выходят полицейские катера
+      if chase && boat && count(cops, c => c.t == 10) < min(3, st) && gt > copSpawnAt {
+        let ba = rad(random(360))
+        let bx2 = px + sin(ba) * 620
+        let by2 = py - cos(ba) * 620
+        if bx2 > -SEA && by2 > -SEA && bx2 < WW + SEA && by2 < WW + SEA && (bx2 < -BE - 8 || by2 < -BE - 8 || bx2 > WW + BE + 8 || by2 > WW + BE + 8) {
+          cops = cops + [{id: nextId, x: bx2, y: by2, h: deg(ba) + 180, v: 0, hp: 150, sa: gt, t: 10}]
+          nextId = nextId + 1
+          copSpawnAt = gt + 1.5
+        }
+      }
+
+      // ---------- розыск, арест, смерть
+      if alive {
+        if any(cops, c => dist([c.x, c.y], [px, py]) < 420) { seenAt = gt }
+        if gt - seenAt > 6 { heat = max(0, heat - 0.35 * dt) }
+        if st == 0 && hp < 100 { hp = min(100, hp + 3 * dt) }
+        if st > 0 && (!inCar || abs(pv) < 25) && any(cops, c => dist([c.x, c.y], [px, py]) < 52 && abs(c.v) < 130) {
+          bust = bust + dt
+        } else {
+          bust = max(0, bust - dt * 0.6)
+        }
+        // разборка (кроме тачки, которую ждёт заказчик)
+        let chop = CHOPS.find(q => dist([q.x, q.y], [px, py]) < 36)
+        if inCar && chop != null && !(job != null && job.k == "steal" && ct == job.tt) {
+          let pay = round(TYPES[ct].val * clamp(chp / TYPES[ct].hp, 0.2, 1))
+          cash = cash + pay
+          msg = "тачка продана · +$${pay}"
+          msgAt = gt
+          inCar = false
+          pv = 0
+          px = chop.x - 45
+        }
+        // покраска: снимает розыск и чинит машину
+        if inCar && (st > 0 || chp < TYPES[ct].hp * 0.6) && any(SPRAYS, q => dist([q.x, q.y], [px, py]) < 36) {
+          if cash >= 50 {
+            cash = cash - 50
+            heat = 0
+            bust = 0
+            chp = TYPES[ct].hp
+            ccol = PAINTS[random(8)]
+            msg = "перекрашено и починено · −$50"
+            msgAt = gt
+          } else if gt - msgAt > 2.5 {
+            msg = "покраска стоит $50"
+            msgAt = gt
+          }
+        }
+        // бонусы
+        let got = PICKS.filter(q => abs(q.x - px) < 24 && abs(q.y - py) < 24 && !any(taken, t => t.id == q.id && gt - t.t < 45))
+        if len(got) > 0 {
+          let nu = count(got, q => q.k == "uzi")
+          let ns = count(got, q => q.k == "shot")
+          let nr = count(got, q => q.k == "rocket")
+          taken = taken.filter(t => gt - t.t < 45) + got.map(q => {id: q.id, t: gt})
+          hp = min(100, hp + 50 * count(got, q => q.k == "hp"))
+          armor = min(100, armor + 50 * count(got, q => q.k == "armor"))
+          let gc = sum(got.filter(q => q.k == "cash"), q => 40 + floor(hash(q.id, floor(gt)) * 9) * 10)
+          cash = cash + gc
+          ammo = [ammo[0], ammo[1] + 60 * nu, ammo[2] + 10 * ns, ammo[3] + 2 * nr]
+          if wpn == 0 { wpn = nr > 0 ? 3 : (ns > 0 ? 2 : (nu > 0 ? 1 : 0)) }
+          msg = gc > 0 ? "+$${gc}" : get(PKN, first(got).k, "")
+          msgAt = gt
+          haptic("light")
+        }
+        // задания: встань на «!», чтобы взять
+        if job == null && gt - jobAt > 4 && any(BOARDS, q => dist([q.x, q.y], [px, py]) < 40) {
+          let sd = random(1000000)
+          let jk = random(9)
+          let qi = clamp(pci + (hash(sd, 1) < 0.5 ? -1 : 1) * (3 + floor(hash(sd, 2) * 3)), 0, N)
+          let qj = clamp(pcj + (hash(sd, 3) < 0.5 ? -1 : 1) * (3 + floor(hash(sd, 4) * 3)), 0, N - 1)
+          if jk == 0 {
+            job = {k: "race", step: 0, need: "car", until: gt + 60, pay: 300, pts: range(4).map(k => [clamp(pci + round((hash(sd, k, 5) - 0.5) * 10), 0, N) * P + HL, clamp(pcj + round((hash(sd, k, 6) - 0.5) * 10), 0, N) * P + HL])}
+            msg = inCar ? "гонка: 4 точки за 60 с" : "гонка! найди машину, 60 с"
+          } else if jk == 1 {
+            let tt = [2, 7, 8, 3][floor(hash(sd, 7) * 4)]
+            parked = parked + [{id: nextId, x: qi * P + HL + 28, y: qj * P + 180, h: 180, t: tt, c: PAINTS[floor(hash(sd, 8) * 8)], hp: TYPES[tt].hp}]
+            job = {k: "steal", tt: tt, tid: nextId, tx: clamp(pci + (pci < N / 2 ? 5 : -5), 0, N) * P + HL, ty: clamp(pcj + (pcj < N / 2 ? 5 : -5), 0, N) * P + HL, until: gt + 150, pay: TYPES[tt].val * 2 + 150}
+            nextId = nextId + 1
+            msg = "заказ: угнать ${TYPES[tt].n}"
+          } else if jk == 2 {
+            movers = movers + [{id: nextId, k: "car", x: qi * P + HL + 14, y: qj * P + 180, d: 0, v: 0, cruise: 160, t: 7, c: #141518, hp: 240, n: 0, L: 14, flee: 0}]
+            job = {k: "hit", tid: nextId, until: gt + 100, pay: 450}
+            nextId = nextId + 1
+            msg = "заказ: взорвать чёрный лимузин"
+          } else if jk == 3 {
+            // контрабанда: катер → буй в море → пирс
+            let sdS = floor(hash(sd, 9) * 4)
+            let al = 400 + hash(sd, 10) * (WW - 800)
+            let out = BE + 380 + hash(sd, 11) * 280
+            let pq = PIERS[floor(hash(sd, 12) * 4)]
+            job = {k: "smuggle", step: 0, need: "boat", until: gt + 180, pay: 650, pts: [sdS == 0 ? [al, -out] : (sdS == 1 ? [al, WW + out] : (sdS == 2 ? [-out, al] : [WW + out, al])), [pq.bx + 40, pq.by + 40]]}
+            msg = "контрабанда: катер у пирса, груз у буя"
+          } else if jk == 4 {
+            job = {k: "taxi", step: 0, need: "car", until: gt + 80, pay: 220, pts: [[qi * P + HL, qj * P + HL], [clamp(qi + (qi < N / 2 ? 6 : -6), 0, N) * P + HL, clamp(qj + (qj < N / 2 ? 6 : -6), 0, N) * P + HL]]}
+            msg = "такси: забери пассажира"
+          } else if jk == 5 {
+            job = {k: "escape", until: gt + 90, pay: 500, t0: gt}
+            heat = max(heat, 3)
+            seenAt = gt
+            msg = "уйди от погони: сбрось все звёзды"
+          } else if jk == 6 {
+            // гонка по воде: 4 буя вокруг острова
+            let s2 = floor(hash(sd, 13) * 4)
+            job = {k: "searace", step: 0, need: "boat", until: gt + 120, pay: 450, pts: range(4).map(k => [(s2 + k) % 4].map(sd2 => [sd2 == 0 ? WW / 2 + (hash(sd, k, 14) - 0.5) * WW : (sd2 == 1 ? WW + BE + 250 : (sd2 == 2 ? WW / 2 + (hash(sd, k, 14) - 0.5) * WW : -BE - 250)), sd2 == 0 ? -BE - 250 : (sd2 == 1 ? WW / 2 + (hash(sd, k, 15) - 0.5) * WW : (sd2 == 2 ? WW + BE + 250 : WW / 2 + (hash(sd, k, 15) - 0.5) * WW))])[0])}
+            msg = "морская гонка: катер у пирса, 4 буя"
+          } else {
+            let cp = jk == 8
+            job = {k: "rampage", cops: cp, n: 0, need: cp ? 4 : 6, until: gt + (cp ? 90 : 60), pay: cp ? 650 : 400}
+            if cp {
+              ammo = set(ammo, 3, ammo[3] + 4)
+              wpn = 3
+              heat = max(heat, 2)
+              seenAt = gt
+            }
+            msg = cp ? "охота на копов: 4 машины · держи базуку" : "разгром: взорви 6 машин за 60 с"
+          }
+          msgAt = gt
+          haptic("medium")
+        }
+        if job != null {
+          if gt > job.until {
+            job = null
+            jobAt = gt
+            msg = "задание провалено"
+            msgAt = gt
+          } else if job.pts != null {
+            // задания по точкам: гонки, такси, контрабанда
+            let okN = job.need == "boat" ? boat : inCar && !boat
+            if okN && dist(job.pts[job.step], [px, py]) < 55 {
+              if job.step >= len(job.pts) - 1 {
+                cash = cash + job.pay
+                msg = (job.k == "taxi" ? "пассажир доставлен" : (job.k == "smuggle" ? "груз доставлен" : "гонка выиграна")) + " · +$${job.pay}"
+                job = null
+                jobAt = gt
+              } else {
+                job = merge(job, {step: job.step + 1})
+                msg = job.k == "taxi" ? "пассажир сел — вези" : (job.k == "smuggle" ? "груз на борту! береговая охрана" : "точка ${job.step}/4")
+                if job.k == "smuggle" {
+                  heat = max(heat, 2)
+                  seenAt = gt
+                }
+              }
+              msgAt = gt
+              haptic("medium")
+            }
+          } else if job.k == "steal" {
+            if inCar && ct == job.tt && dist([job.tx, job.ty], [px, py]) < 50 {
+              let pay2 = round(job.pay * clamp(chp / TYPES[ct].hp, 0.4, 1))
+              cash = cash + pay2
+              msg = "заказ сдан · +$${pay2}"
+              msgAt = gt
+              job = null
+              jobAt = gt
+              inCar = false
+              pv = 0
+              haptic("medium")
+            }
+          } else if job.k == "hit" && !any(movers, m => m.id == job.tid) {
+            cash = cash + job.pay
+            heat = min(5, heat + 1)
+            msg = "цель устранена · +$${job.pay}"
+            msgAt = gt
+            job = null
+            jobAt = gt
+          } else if (job.k == "escape" && heat <= 0.01 && gt - job.t0 > 3) || (job.k == "rampage" && job.n >= job.need) {
+            cash = cash + job.pay
+            msg = (job.k == "escape" ? "ушёл от погони" : "задание выполнено") + " · +$${job.pay}"
+            msgAt = gt
+            job = null
+            jobAt = gt
+            haptic("medium")
+          }
+        }
+        best = max(best, cash)
+        if hp <= 0 {
+          mode = "down"
+          downWhy = "dead"
+          downAt = gt
+          firing = false
+          if inCar {
+            inCar = false
+          }
+        } else if bust > 2.2 {
+          mode = "down"
+          downWhy = "busted"
+          downAt = gt
+          firing = false
+        }
+      }
+      if mode == "down" && gt - downAt > 3.2 {
+        cash = floor(cash * (downWhy == "dead" ? 0.8 : 0.7))
+        mode = "play"
+        hp = 100
+        heat = 0
+        bust = 0
+        inCar = false
+        pv = 0
+        cops = []
+        bullets = []
+        job = null
+        armor = 0
+        ammo = [-1, 0, 0, 0]
+        wpn = 0
+        parked = parked.filter(c => c.t != 9) + BOATS
+        px = HOME[0]
+        py = HOME[1]
+        ph = 90
+        msg = downWhy == "dead" ? "больница · −20% денег, оружие пропало" : "залог −30% · оружие изъято"
+        msgAt = gt
+      }
+    }
+  }
+
+  Box {
+    fill: true
+    background: #1c2228
+    // асфальт, разметка, зебры и море вокруг острова
+    Shader {
+      fill: true
+      fallback: #33373d
+      uniforms: {cam: [camX, camY], zoom: zoom, dpw: W, ww: WW, be: BE}
+      code: """
+        uniform float2 cam;
+        uniform float zoom;
+        uniform float dpw;
+        uniform float ww;
+        uniform float be;
+        half4 main(float2 p) {
+          float k = dpw / size.x;
+          float2 w = cam + (p * k - size * k * 0.5) / zoom;
+          if (w.x < 0.0 || w.y < 0.0 || w.x > ww || w.y > ww) {
+            // насколько далеко от края острова
+            float ex = max(max(-w.x, w.x - ww), max(-w.y, w.y - ww));
+            float gr = fract(sin(dot(floor(w / 3.0), float2(12.9898, 78.233))) * 43758.5453);
+            float sw = sin(w.x * 0.045 + w.y * 0.03 + time * 1.6) * 4.0;
+            if (ex < be + sw * 0.5) {
+              half3 sand = half3(0.90, 0.82, 0.62) - half3(gr * 0.05);
+              if (ex > be - 14.0 + sw * 0.5) { sand = sand * 0.82; }
+              if (ex < 6.0) { sand = half3(0.62, 0.61, 0.58); }
+              return half4(sand, 1.0);
+            }
+            float d = ex - be;
+            float wave = sin(w.x * 0.05 + time * 1.3) * sin(w.y * 0.04 - time * 0.9) * 0.5 + 0.5;
+            float deep = clamp(d / 420.0, 0.0, 1.0);
+            half3 sea = mix(half3(0.18, 0.62, 0.66), half3(0.07, 0.24, 0.40), deep) + half3(0.0, 0.04, 0.05) * wave;
+            if (d < 10.0 + sw) { sea = mix(sea, half3(0.95, 0.97, 0.98), 0.7); }
+            if (fract(d * 0.012 - time * 0.25) < 0.04 && d < 300.0) { sea = mix(sea, half3(1.0), 0.25 * (1.0 - d / 300.0)); }
+            return half4(sea, 1.0);
+          }
+          float2 m = mod(w, 260.0);
+          float n = fract(sin(dot(floor(w / 2.0), float2(12.9898, 78.233))) * 43758.5453);
+          half3 c = half3(0.20, 0.21, 0.23) + half3(n * 0.03);
+          bool v = m.x < 100.0;
+          bool h = m.y < 100.0;
+          if (v && !h) {
+            float d = abs(m.x - 50.0);
+            if (d < 1.4 && mod(m.y, 30.0) < 16.0) { c = half3(0.93, 0.80, 0.26); }
+            if (abs(d - 38.0) < 0.8) { c = half3(0.62, 0.62, 0.60); }
+            if (((m.y > 104.0 && m.y < 120.0) || (m.y > 240.0 && m.y < 256.0)) && d < 36.0 && mod(m.x, 9.0) < 4.5) { c = half3(0.85, 0.85, 0.82); }
+          }
+          if (h && !v) {
+            float d = abs(m.y - 50.0);
+            if (d < 1.4 && mod(m.x, 30.0) < 16.0) { c = half3(0.93, 0.80, 0.26); }
+            if (abs(d - 38.0) < 0.8) { c = half3(0.62, 0.62, 0.60); }
+            if (((m.x > 104.0 && m.x < 120.0) || (m.x > 240.0 && m.x < 256.0)) && d < 36.0 && mod(m.y, 9.0) < 4.5) { c = half3(0.85, 0.85, 0.82); }
+          }
+          return half4(c, 1.0);
+        }
+      """
+    }
+    Canvas {
+      fill: true
+      translate(W / 2, H / 2) {
+        scale(zoom, zoom, 0, 0) {
+          translate(-camX, -camY) {
+            // пирсы
+            for q in PIERS {
+              if abs((q.x0 + q.x1) / 2 - camX) < VW + 60 && abs((q.y0 + q.y1) / 2 - camY) < VH + 60 {
+                rect(q.x0 + 4, q.y0 + 5, q.x1 - q.x0, q.y1 - q.y0, fill: alpha(black, 0.3))
+                rect(q.x0, q.y0, q.x1 - q.x0, q.y1 - q.y0, fill: #8a6a48)
+                for k in range(8) {
+                  if q.x1 - q.x0 < q.y1 - q.y0 {
+                    rect(q.x0, q.y0 + k * 10, q.x1 - q.x0, 1.5, fill: #5e4630)
+                  } else {
+                    rect(q.x0 + k * 10, q.y0, 1.5, q.y1 - q.y0, fill: #5e4630)
+                  }
+                }
+              }
+            }
+            // пляж: зонтики и пальмы
+            for d in vDecor {
+              if d.k == "u" {
+                rect(d.x - 9, d.y + 6, 18, 10, radius: 2, fill: alpha(white, 0.85))
+                circle(d.x + 3, d.y + 4, 15, fill: alpha(black, 0.2))
+                circle(d.x, d.y, 15, fill: d.c)
+                circle(d.x, d.y, 15, stroke: alpha(white, 0.8), width: 2)
+                circle(d.x, d.y, 3, fill: white)
+              } else {
+                circle(d.x + 6, d.y + 6, 18, fill: alpha(black, 0.2))
+                for k in range(5) {
+                  line(d.x, d.y, d.x + sin(rad(k * 72 + d.x)) * 20, d.y - cos(rad(k * 72 + d.x)) * 20, stroke: #2f8a3a, width: 7, cap: round)
+                }
+                circle(d.x, d.y, 5, fill: #6b4a2a)
+              }
+            }
+            // кварталы: тротуар, земля, парки, парковки
+            for b in vBlocks {
+              let bx = b.i * P + R
+              let by = b.j * P + R
+              rect(bx - 10, by - 10, BS + 20, BS + 20, radius: 8, fill: #a29f97)
+              rect(bx, by, BS, BS, radius: 4, fill: b.k < 0.12 ? #3f7a3a : (b.k < 0.2 ? #45484d : #7a776f))
+              if b.k < 0.12 {
+                rect(bx + 74, by, 12, BS, fill: #c9b98f)
+                rect(bx, by + 74, BS, 12, fill: #c9b98f)
+                for t in range(6) {
+                  let tx = bx + 18 + hash(b.i, b.j, t, 1) * 124
+                  let ty = by + 18 + hash(b.i, b.j, t, 2) * 124
+                  circle(tx + 5, ty + 6, 16, fill: alpha(black, 0.25))
+                  circle(tx, ty, 16, fill: #2e6b2c)
+                  circle(tx - 4, ty - 4, 8, fill: #4b9445)
+                }
+              } else if b.k < 0.2 {
+                for t in range(6) {
+                  rect(bx + 12 + t * 26, by + 10, 2, 44, fill: alpha(white, 0.7))
+                  rect(bx + 12 + t * 26, by + 106, 2, 44, fill: alpha(white, 0.7))
+                }
+              }
+            }
+            // площадки: разборка, покраска, оружейная, задания
+            for q in CHOPS + SPRAYS + AMMUS + BOARDS {
+              if abs(q.x - camX) < VW + 40 && abs(q.y - camY) < VH + 40 {
+                let pc = any(CHOPS, z => z.x == q.x) ? #3ccf6e : (any(SPRAYS, z => z.x == q.x) ? #c56cf0 : (any(AMMUS, z => z.x == q.x) ? #f08a24 : #f2c230))
+                let pg = any(CHOPS, z => z.x == q.x) ? "$" : (any(SPRAYS, z => z.x == q.x) ? "✦" : (any(AMMUS, z => z.x == q.x) ? "⊕" : "!"))
+                rect(q.x - 32, q.y - 32, 64, 64, radius: 10, fill: alpha(pc, 0.25 + 0.12 * sin(gt * 4)))
+                rect(q.x - 32, q.y - 32, 64, 64, radius: 10, stroke: pc, width: 3)
+                text(pg, q.x, q.y, size: 30, bold: true, align: center, color: pc)
+              }
+            }
+            // бонусы
+            for q in vPicks {
+              let bob = sin(gt * 4 + q.id) * 2
+              circle(q.x + 2, q.y + 4, 11, fill: alpha(black, 0.3))
+              circle(q.x, q.y + bob, 11, fill: q.k == "hp" ? #e04848 : (q.k == "armor" ? #4aa3e0 : (q.k == "cash" ? #2fae5a : #f08a24)))
+              circle(q.x, q.y + bob, 11, stroke: alpha(white, 0.9), width: 2)
+              text(q.k == "hp" ? "+" : (q.k == "armor" ? "◆" : (q.k == "cash" ? "$" : (q.k == "uzi" ? "А" : (q.k == "shot" ? "Д" : "Б")))), q.x, q.y + bob, size: 13, bold: true, align: center, color: white)
+            }
+            // цели задания
+            if job != null && job.pts != null {
+              for k in range(job.step + 1, len(job.pts)) {
+                circle(job.pts[k][0], job.pts[k][1], 26, stroke: alpha(#f2c230, 0.35), width: 3)
+              }
+              // буи в море
+              if job.need == "boat" {
+                for k in range(job.step, len(job.pts)) {
+                  if job.k == "searace" || k == 0 {
+                    circle(job.pts[k][0], job.pts[k][1] + sin(gt * 2 + k) * 2, 10, fill: #e8453c)
+                    circle(job.pts[k][0], job.pts[k][1] + sin(gt * 2 + k) * 2, 5, fill: white)
+                  }
+                }
+                if job.k == "smuggle" && job.step == 0 {
+                  rect(job.pts[0][0] + 10, job.pts[0][1] - 6, 14, 12, radius: 2, fill: #8a6a48)
+                }
+              }
+              // пассажир машет рукой
+              if job.k == "taxi" && job.step == 0 {
+                rect(job.pts[0][0] - 7, job.pts[0][1] - 4, 14, 8, radius: 4, fill: #f2c94c)
+                circle(job.pts[0][0], job.pts[0][1], 3.8, fill: #d9a066)
+                rect(job.pts[0][0] + 5, job.pts[0][1] - 14 + sin(gt * 10) * 3, 3, 10, radius: 1.5, fill: #f2c94c)
+              }
+            }
+            if jt != null {
+              circle(jt[0], jt[1], 34 + sin(gt * 6) * 5, stroke: #f2c230, width: 4)
+              circle(jt[0], jt[1], 46 + sin(gt * 6) * 5, stroke: alpha(#f2c230, 0.4), width: 2)
+            }
+            // следы: кровь и сгоревшие машины
+            for d in vDec {
+              if d.k == "blood" {
+                circle(d.x + 4, d.y + 3, 12, fill: alpha(#7a0c0c, 0.8))
+                circle(d.x - 7, d.y + 6, 6, fill: alpha(#7a0c0c, 0.8))
+                rotate(d.h, d.x, d.y) {
+                  rect(d.x - 6, d.y - 5, 12, 9, radius: 4, fill: d.c)
+                  circle(d.x, d.y - 9, 4, fill: d.s)
+                  rect(d.x - 5, d.y + 4, 3, 8, radius: 1.5, fill: #2a2a35)
+                  rect(d.x + 2, d.y + 4, 3, 8, radius: 1.5, fill: #2a2a35)
+                }
+              } else {
+                circle(d.x, d.y, 30, fill: alpha(black, 0.35))
+                rotate(d.h, d.x, d.y) {
+                  rect(d.x - 11, d.y - 21, 22, 42, radius: 5, fill: #1e1e1e)
+                  rect(d.x - 8, d.y - 9, 16, 18, radius: 3, fill: #3a302a)
+                }
+                if gt - d.t < 8 {
+                  circle(d.x + sin(gt * 9 + d.x) * 3, d.y - 4, 9 + sin(gt * 13) * 3, fill: alpha(#ff7a1a, 0.85))
+                  circle(d.x, d.y - 6, 5 + sin(gt * 17) * 2, fill: alpha(#ffe27a, 0.9))
+                }
+              }
+            }
+            // пешеходы
+            for m in vPeds {
+              let sw = sin(gt * m.v * 0.35 + m.id) * 3.5
+              rotate(m.d * 90, m.x, m.y) {
+                rect(m.x - 4.5, m.y - 3 + sw, 3, 8, radius: 1.5, fill: #2a2a35)
+                rect(m.x + 1.5, m.y - 3 - sw, 3, 8, radius: 1.5, fill: #2a2a35)
+                rect(m.x - 7, m.y - 4, 14, 8, radius: 4, fill: m.c)
+                circle(m.x, m.y, 3.8, fill: m.s)
+              }
+            }
+            // игрок пешком
+            if mode != "title" && !inCar && !(mode == "down" && downWhy == "dead") {
+              let sw2 = sin(gt * 14) * 3.5 * min(1, pv / 40)
+              circle(px, py, 15, fill: alpha(#ffd84a, 0.18 + 0.08 * sin(gt * 6)))
+              rotate(ph, px, py) {
+                rect(px - 4.5, py - 3 + sw2, 3, 8, radius: 1.5, fill: #1d1d22)
+                rect(px + 1.5, py - 3 - sw2, 3, 8, radius: 1.5, fill: #1d1d22)
+                rect(px - 7.5, py - 4.5, 15, 9, radius: 4, fill: #f2f2f2)
+                rect(px + 4, py - 12, 2.5, 9, fill: #222)
+                circle(px, py, 4, fill: #d9a066)
+              }
+            }
+            if mode == "down" && downWhy == "dead" {
+              circle(px + 4, py + 3, 13, fill: alpha(#7a0c0c, 0.85))
+              rotate(ph + 70, px, py) {
+                rect(px - 7.5, py - 4.5, 15, 9, radius: 4, fill: #f2f2f2)
+                circle(px, py - 9, 4, fill: #d9a066)
+              }
+            }
+            // пенный след за катером
+            if boat && abs(pv) > 30 {
+              rotate(ph, px, py) {
+                for k in range(5) {
+                  circle(px + sin(gt * 9 + k) * 3, py + TYPES[ct].l / 2 + 6 + k * 13, 6 + k * 3, fill: alpha(white, 0.5 - k * 0.09))
+                }
+              }
+            }
+            // машины
+            for c in vCars {
+              let T = TYPES[c.t]
+              let hw = T.w / 2
+              let hl = T.l / 2
+              rotate(c.h, c.x, c.y) {
+                if c.t >= 9 {
+                  // катер: острый нос, палуба, ветровое стекло, мотор
+                  path([[c.x, c.y - hl + 4], [c.x + hw + 3, c.y - hl + 22], [c.x + hw + 3, c.y + hl + 4], [c.x - hw + 3, c.y + hl + 4], [c.x - hw + 3, c.y - hl + 22]], closed: true, fill: alpha(#05202e, 0.35))
+                  path([[c.x, c.y - hl], [c.x + hw, c.y - hl + 18], [c.x + hw, c.y + hl], [c.x - hw, c.y + hl], [c.x - hw, c.y - hl + 18]], closed: true, fill: c.t == 10 ? #f4f4f4 : #f2f2f2)
+                  path([[c.x, c.y - hl + 6], [c.x + hw - 4, c.y - hl + 20], [c.x + hw - 4, c.y + hl - 4], [c.x - hw + 4, c.y + hl - 4], [c.x - hw + 4, c.y - hl + 20]], closed: true, fill: c.t == 10 ? #1d3d7a : c.c)
+                  rect(c.x - hw + 4, c.y - hl + T.l * 0.36, T.w - 8, 5, radius: 2, fill: #1d2833)
+                  rect(c.x - hw + 6, c.y + hl * 0.25, T.w - 12, hl * 0.4, radius: 3, fill: alpha(white, 0.75))
+                  rect(c.x - 5, c.y + hl - 2, 10, 7, radius: 2, fill: #222222)
+                  if c.t == 10 {
+                    rect(c.x - hw + 4, c.y - 2, hw - 4, 4, fill: floor(gt * 6) % 2 == 0 ? #ff2a2a : #5a1010)
+                    rect(c.x, c.y - 2, hw - 4, 4, fill: floor(gt * 6) % 2 == 1 ? #2a6bff : #10205a)
+                  }
+                } else {
+                rect(c.x - hw + 3, c.y - hl + 4, T.w, T.l, radius: 6, fill: alpha(black, 0.35))
+                rect(c.x - hw, c.y - hl, T.w, T.l, radius: 6, fill: c.c)
+                if c.t == 5 {
+                  rect(c.x - hw, c.y - hl, T.w, T.l * 0.22, radius: 6, fill: #15171c)
+                  rect(c.x - hw, c.y + hl - T.l * 0.18, T.w, T.l * 0.18, radius: 6, fill: #15171c)
+                } else if c.t == 8 {
+                  rect(c.x - hw + 2, c.y + hl - T.l * 0.42, T.w - 4, T.l * 0.4, radius: 3, fill: mix(c.c, black, 0.35))
+                }
+                rect(c.x - hw + 2.5, c.y - hl + T.l * 0.24, T.w - 5, T.l * 0.17, radius: 2, fill: #1d2833)
+                rect(c.x - hw + 3, c.y - hl + T.l * 0.42, T.w - 6, T.l * 0.28, radius: 3, fill: mix(c.c, white, 0.2))
+                rect(c.x - hw + 3, c.y + hl - T.l * 0.27, T.w - 6, T.l * 0.11, radius: 2, fill: #1d2833)
+                rect(c.x - hw + 2, c.y - hl, 5, 3, fill: #fff6c8)
+                rect(c.x + hw - 7, c.y - hl, 5, 3, fill: #fff6c8)
+                rect(c.x - hw + 2, c.y + hl - 2.5, 5, 2.5, fill: #d0301e)
+                rect(c.x + hw - 7, c.y + hl - 2.5, 5, 2.5, fill: #d0301e)
+                if c.t == 6 {
+                  text("SWAT", c.x, c.y + hl * 0.45, size: 7, bold: true, align: center, color: alpha(white, 0.7))
+                }
+                if c.t == 7 {
+                  rect(c.x - hw + 3, c.y - hl + T.l * 0.45, T.w - 6, T.l * 0.2, radius: 2, fill: #1d2833)
+                }
+                if c.t == 5 || c.t == 6 {
+                  rect(c.x - hw + 2, c.y - 2, hw - 2, 5, fill: floor(gt * 6) % 2 == 0 ? #ff2a2a : #5a1010)
+                  rect(c.x, c.y - 2, hw - 2, 5, fill: floor(gt * 6) % 2 == 1 ? #2a6bff : #10205a)
+                } else if c.t == 4 {
+                  rect(c.x - 5, c.y + 1, 10, 4, radius: 1, fill: #222222)
+                } else if c.t == 2 {
+                  rect(c.x - 3.5, c.y - hl, 2.5, T.l, fill: alpha(white, 0.55))
+                  rect(c.x + 1, c.y - hl, 2.5, T.l, fill: alpha(white, 0.55))
+                }
+                }
+                if c.hp < T.hp * 0.35 {
+                  circle(c.x + sin(gt * 7) * 2, c.y - hl + 8, 6 + sin(gt * 9) * 2, fill: alpha(#666666, 0.55))
+                }
+              }
+            }
+            // нитро: пламя из выхлопа
+            if inCar && nit && mode == "play" {
+              rotate(ph, px, py) {
+                circle(px - 4, py + TYPES[ct].l / 2 + 7 + sin(gt * 40) * 2, 6, fill: alpha(#4ab8ff, 0.85))
+                circle(px + 4, py + TYPES[ct].l / 2 + 7 + cos(gt * 37) * 2, 6, fill: alpha(#4ab8ff, 0.85))
+                circle(px, py + TYPES[ct].l / 2 + 14, 7 + sin(gt * 30) * 2, fill: alpha(#ff9a2a, 0.6))
+              }
+            }
+            // пули и ракеты
+            for b in bullets {
+              if b.rk {
+                line(b.x, b.y, b.x - b.vx * 0.09, b.y - b.vy * 0.09, stroke: alpha(#cccccc, 0.5), width: 6, cap: round)
+                circle(b.x, b.y, 5, fill: #ffb03a)
+              } else {
+                line(b.x, b.y, b.x - b.vx * 0.02, b.y - b.vy * 0.02, stroke: b.o == "p" ? #ffe066 : #ff6b6b, width: 2.5, cap: round)
+              }
+            }
+            // взрывы
+            for b in booms {
+              let a = gt - b.t
+              circle(b.x, b.y, 24 + a * 100, fill: alpha(#ff8a1f, max(0, 0.85 - a)))
+              circle(b.x, b.y, 12 + a * 60, fill: alpha(#ffe27a, max(0, 1 - a * 1.6)))
+              circle(b.x, b.y, 34 + a * 120, stroke: alpha(white, max(0, 0.6 - a)), width: 3)
+            }
+            // дома: стены к центру экрана, крыша сдвинута от него — вид сверху с высотой
+            for b in vBld {
+              let ox = (b.x + b.w / 2 - camX) * b.ht * 0.0012
+              let oy = (b.y + b.h / 2 - camY) * b.ht * 0.0012
+              let x0 = b.x
+              let y0 = b.y
+              let x1 = b.x + b.w
+              let y1 = b.y + b.h
+              if ox > 0 {
+                path([[x0, y0], [x0 + ox, y0 + oy], [x0 + ox, y1 + oy], [x0, y1]], closed: true, fill: mix(b.c, black, 0.5))
+              } else {
+                path([[x1, y0], [x1 + ox, y0 + oy], [x1 + ox, y1 + oy], [x1, y1]], closed: true, fill: mix(b.c, black, 0.5))
+              }
+              if oy > 0 {
+                path([[x0, y0], [x1, y0], [x1 + ox, y0 + oy], [x0 + ox, y0 + oy]], closed: true, fill: mix(b.c, black, 0.32))
+              } else {
+                path([[x0, y1], [x1, y1], [x1 + ox, y1 + oy], [x0 + ox, y1 + oy]], closed: true, fill: mix(b.c, black, 0.32))
+              }
+              rect(x0 + ox, y0 + oy, b.w, b.h, fill: b.c)
+              rect(x0 + ox + 4, y0 + oy + 4, b.w - 8, b.h - 8, stroke: mix(b.c, black, 0.18), width: 2)
+              rect(x0 + ox + b.w * (0.15 + b.ac * 0.45), y0 + oy + b.h * (0.6 - b.ac * 0.3), 14, 10, radius: 2, fill: mix(b.c, white, 0.35))
+            }
+          }
+        }
+      }
+
+      // ---------- интерфейс поверх мира
+      if mode != "title" {
+        // джойстик
+        if stick != null && mode == "play" {
+          let kr = min(1, 58 / max(reach, 1))
+          circle(stick.startX, stick.startY, 58, fill: alpha(white, 0.08))
+          circle(stick.startX, stick.startY, 58, stroke: alpha(white, 0.3), width: 2)
+          circle(stick.startX + (stick.x - stick.startX) * kr, stick.startY + (stick.y - stick.startY) * kr, 26, fill: alpha(white, 0.35))
+        }
+        // деньги и здоровье
+        text("$" + fmtNum(cash), 18, TOP + 26, size: 28, bold: true, color: black, align: start)
+        text("$" + fmtNum(cash), 16, TOP + 24, size: 28, bold: true, color: #7ee07e, align: start)
+        rect(16, TOP + 46, 124, 9, radius: 4.5, fill: alpha(black, 0.55))
+        rect(16, TOP + 46, 124 * clamp(hp, 0, 100) / 100, 9, radius: 4.5, fill: #e04848)
+        if armor > 0 {
+          rect(16, TOP + 58, 124, 6, radius: 3, fill: alpha(black, 0.55))
+          rect(16, TOP + 58, 124 * clamp(armor, 0, 100) / 100, 6, radius: 3, fill: #b9c4d0)
+        }
+        if inCar {
+          rect(16, TOP + 68, 124, 9, radius: 4.5, fill: alpha(black, 0.55))
+          rect(16, TOP + 68, 124 * clamp(chp / TYPES[ct].hp, 0, 1), 9, radius: 4.5, fill: chp / TYPES[ct].hp < 0.35 ? #f08a24 : #4aa3e0)
+          text(TYPES[ct].n, 146, TOP + 72, size: 12, color: white, align: start)
+        }
+        // оружие и задание
+        text(WPN[wpn].n + (ammo[wpn] > 0 ? " · ${ammo[wpn]}" : ""), 17, TOP + 96, size: 14, bold: true, color: black, align: start)
+        text(WPN[wpn].n + (ammo[wpn] > 0 ? " · ${ammo[wpn]}" : ""), 16, TOP + 95, size: 14, bold: true, color: #ffd07a, align: start)
+        if job != null {
+          text(jtxt, 17, TOP + 118, size: 14, bold: true, color: black, align: start)
+          text(jtxt, 16, TOP + 117, size: 14, bold: true, color: job.until - gt < 10 && floor(gt * 3) % 2 == 0 ? #ff5a4a : #f2c230, align: start)
+        }
+        // стрелка к цели задания, если та за краем экрана
+        if jt != null {
+          let jsx = W / 2 + (jt[0] - camX) * zoom
+          let jsy = H / 2 + (jt[1] - camY) * zoom
+          if jsx < 20 || jsy < TOP + 20 || jsx > W - 20 || jsy > H - 20 {
+            let ja = atan2(jt[0] - camX, -(jt[1] - camY))
+            let ax = W / 2 + sin(ja) * (W / 2 - 34)
+            let ay = H / 2 - cos(ja) * (H / 2 - 120)
+            rotate(deg(ja), ax, ay) {
+              path([[ax, ay - 18], [ax + 13, ay + 11], [ax, ay + 5], [ax - 13, ay + 11]], closed: true, fill: #f2c230, stroke: black, width: 2)
+            }
+          }
+        }
+        // звёзды розыска
+        for i in range(5) {
+          text("★", W - 24 - (4 - i) * 24, TOP + 25, size: 24, align: center, color: black)
+          text("★", W - 26 - (4 - i) * 24, TOP + 23, size: 24, align: center, color: i < stars ? (gt - seenAt < 1 && floor(gt * 4) % 2 == 0 ? #ff4a3a : #f2c230) : alpha(white, 0.25))
+        }
+        // мини-карта
+        let mx = W - MS - 14
+        let my = TOP + 44
+        // море, пляж, остров с дорогами
+        rect(mx, my, MS, MS, radius: 10, fill: alpha(#0f4660, 0.82))
+        rect(mx + (MM - BE) * MSC, my + (MM - BE) * MSC, (WW + 2 * BE) * MSC, (WW + 2 * BE) * MSC, radius: 3, fill: alpha(#d9c79a, 0.85))
+        rect(mx + MM * MSC, my + MM * MSC, WW * MSC, WW * MSC, fill: alpha(#0d1117, 0.85))
+        for i in range(N + 1) {
+          rect(mx + (MM + i * P + HL) * MSC - 0.75, my + MM * MSC, 1.5, WW * MSC, fill: alpha(white, 0.22))
+          rect(mx + MM * MSC, my + (MM + i * P + HL) * MSC - 0.75, WW * MSC, 1.5, fill: alpha(white, 0.22))
+        }
+        for q in PIERS { circle(mx + (MM + q.bx) * MSC, my + (MM + q.by) * MSC, 3, fill: #ffffff) }
+        for q in CHOPS { circle(mx + (MM + q.x) * MSC, my + (MM + q.y) * MSC, 3, fill: #3ccf6e) }
+        for q in SPRAYS { circle(mx + (MM + q.x) * MSC, my + (MM + q.y) * MSC, 3, fill: #c56cf0) }
+        for q in AMMUS { circle(mx + (MM + q.x) * MSC, my + (MM + q.y) * MSC, 3, fill: #f08a24) }
+        if job == null {
+          for q in BOARDS { text("!", mx + (MM + q.x) * MSC, my + (MM + q.y) * MSC, size: 11, bold: true, align: center, color: #f2c230) }
+        }
+        if jt != null {
+          circle(mx + clamp((MM + jt[0]) * MSC, 3, MS - 3), my + clamp((MM + jt[1]) * MSC, 3, MS - 3), 4.5, fill: floor(gt * 4) % 2 == 0 ? #f2c230 : white)
+        }
+        for c in cops {
+          circle(mx + clamp((MM + c.x) * MSC, 2, MS - 2), my + clamp((MM + c.y) * MSC, 2, MS - 2), 2.5, fill: floor(gt * 6) % 2 == 0 ? #ff3a3a : #3a7aff)
+        }
+        circle(mx + clamp((MM + px) * MSC, 3, MS - 3), my + clamp((MM + py) * MSC, 3, MS - 3), 3.5, fill: #ffd84a)
+        // сообщения
+        if shown && mode == "play" {
+          text(msg, W / 2 + 2, H * 0.3 + 2, size: 20, bold: true, align: center, color: black)
+          text(msg, W / 2, H * 0.3, size: 20, bold: true, align: center, color: #f2c230)
+        }
+        if bust > 0.1 && mode == "play" {
+          text("тебя вяжут!", W / 2 + 2, H * 0.22 + 2, size: 24, bold: true, align: center, color: black)
+          text("тебя вяжут!", W / 2, H * 0.22, size: 24, bold: true, align: center, color: #6aa8ff)
+          rect(W / 2 - 70, H * 0.22 + 20, 140, 8, radius: 4, fill: alpha(black, 0.6))
+          rect(W / 2 - 70, H * 0.22 + 20, 140 * min(1, bust / 2.2), 8, radius: 4, fill: #6aa8ff)
+        }
+        if mode == "down" {
+          rect(0, H * 0.36, W, 110, fill: alpha(black, 0.55))
+          text(downWhy == "dead" ? "ТЫ ПОГИБ" : "АРЕСТОВАН", W / 2, H * 0.36 + 44, size: 44, bold: true, align: center, color: downWhy == "dead" ? #e83a3a : #5a9cff)
+          text(downWhy == "dead" ? "врачи заберут 20% денег и оружие" : "залог — 30% денег, оружие изымут", W / 2, H * 0.36 + 84, size: 16, align: center, color: white)
+        }
+      }
+
+      onTouch: fingers = touches
+    }
+
+    // кнопки: сесть/угнать/выйти и огонь
+    if mode == "play" {
+      Column {
+        fill: true
+        align: end
+        justify: end
+        gap: 14
+        padding: [0, 0, 18, BOT + 26]
+        if (inCar && abs(pv) < 40 && (!boat || canLand)) || near != null {
+          Box {
+            width: 84
+            height: 84
+            radius: 42
+            align: center
+            background: alpha(near.src == "m" || near.src == "c" ? #b8860b : #101418, 0.7)
+            border: 2
+            borderColor: alpha(white, 0.55)
+            onTap: {
+              if inCar {
+                let np = parked + [{id: nextId, x: px, y: py, h: ph, t: ct, c: ccol, hp: chp}]
+                parked = drop(np, max(0, len(np) - 70))
+                nextId = nextId + 1
+                inCar = false
+                pv = 0
+                let ex = px + cos(rad(ph)) * 20
+                let ey = py + sin(rad(ph)) * 20
+                if boat {
+                  px = landP[0]
+                  py = landP[1]
+                } else if (ex % P >= 5 && ex % P <= R - 5 || ey % P >= 5 && ey % P <= R - 5) && ex > 5 && ey > 5 && ex < WW - 5 && ey < WW - 5 || (ex > 5 - BE && ey > 5 - BE && ex < WW + BE - 5 && ey < WW + BE - 5 && (ex < 5 || ey < 5 || ex > WW - 5 || ey > WW - 5)) {
+                  px = ex
+                  py = ey
+                } else {
+                  px = px - cos(rad(ph)) * 20
+                  py = py - sin(rad(ph)) * 20
+                }
+              } else if near != null {
+                let car = near
+                if car.src == "p" {
+                  parked = parked.filter(c => c.id != car.id)
+                  chp = car.hp
+                  msg = TYPES[car.t].n
+                } else if car.src == "m" {
+                  let hor = car.d % 2 == 1
+                  movers = movers.filter(m => m.id != car.id) + [{id: nextId, k: "ped", x: hor ? car.x : round((car.x - HL) / P) * P + HL + 45 * (car.d == 0 ? 1 : -1), y: hor ? round((car.y - HL) / P) * P + HL + 45 * (car.d == 1 ? 1 : -1) : car.y, d: car.d, v: 0, walk: 30, c: SHIRTS[random(8)], s: SKIN[random(4)], hp: 1, n: 0, L: 45, flee: gt + 10}]
+                  nextId = nextId + 1
+                  chp = car.hp
+                  heat = min(5, max(heat, 0.5) + 0.5)
+                  msg = "угнан: ${TYPES[car.t].n}"
+                } else {
+                  cops = cops.filter(c => c.id != car.id)
+                  chp = TYPES[car.t].hp
+                  heat = min(5, max(heat, 2) + 1)
+                  msg = car.t == 6 ? "угнан фургон спецназа!" : (car.t == 10 ? "угнан полицейский катер!" : "угнана полицейская машина!")
+                }
+                ct = car.t
+                ccol = car.c
+                inCar = true
+                px = car.x
+                py = car.y
+                ph = car.h
+                pv = 0
+                msgAt = gt
+              }
+            }
+            Text { text: inCar ? "выйти" : (near.src == "p" ? "сесть" : "угнать"); color: white; fontSize: 16; bold: true; align: center }
+          }
+        }
+        // нитро: рывок на 1.6 с, заряжается 6 с
+        if inCar {
+          Box {
+            width: 66
+            height: 66
+            radius: 33
+            align: center
+            background: alpha(gt - nitroAt > 6 ? #1f6fb8 : #101418, 0.75)
+            border: 2
+            borderColor: alpha(white, gt - nitroAt > 6 ? 0.7 : 0.25)
+            onTap: {
+              if gt - nitroAt > 6 {
+                nitroAt = gt
+                haptic("medium")
+              }
+            }
+            Text { text: gt - nitroAt > 6 ? "нитро" : "${ceil(6 - (gt - nitroAt))}"; color: white; fontSize: 14; bold: true; align: center }
+          }
+        }
+        // смена оружия: следующее, к которому есть патроны
+        Box {
+          width: 66
+          height: 66
+          radius: 33
+          align: center
+          background: alpha(#101418, 0.7)
+          border: 2
+          borderColor: alpha(#ffd07a, 0.6)
+          onTap: {
+            wpn = [1, 2, 3, 4].map(k => (wpn + k) % 4).find(k => ammo[k] != 0)
+            msg = WPN[wpn].n
+            msgAt = gt
+          }
+          Column {
+            align: center
+            Text { text: WPN[wpn].s; color: #ffd07a; fontSize: 13; bold: true; align: center }
+            Text { text: ammo[wpn] < 0 ? "∞" : "${ammo[wpn]}"; color: white; fontSize: 12; align: center }
+          }
+        }
+        Box {
+          width: 96
+          height: 96
+          radius: 48
+          align: center
+          background: alpha(firing ? #e03c3c : #101418, firing ? 0.85 : 0.6)
+          border: 2
+          borderColor: alpha(white, 0.6)
+          scale: firing ? 0.93 : 1
+          onPress: firing = true
+          onRelease: firing = false
+          Text { text: "огонь"; color: white; fontSize: 17; bold: true; align: center }
+        }
+      }
+    }
+
+    // оружейная: открывается, когда стоишь на ней пешком
+    if atShop {
+      Column {
+        fill: true
+        align: center
+        padding: [0, TOP + 150, 0, 0]
+        Column {
+          width: 300
+          padding: 14
+          gap: 8
+          radius: 18
+          background: alpha(#0d1117, 0.9)
+          border: 1
+          borderColor: alpha(#f08a24, 0.6)
+          Text { text: "оружейная · $${fmtNum(cash)}"; color: #f08a24; fontSize: 17; bold: true; align: center }
+          for it in SHOP {
+            Row {
+              fill: width
+              padding: [12, 10, 12, 10]
+              radius: 12
+              background: alpha(cash >= it.p ? #f08a24 : white, cash >= it.p ? 0.22 : 0.06)
+              onTap: {
+                if cash >= it.p {
+                  cash = cash - it.p
+                  if it.w < 0 {
+                    armor = 100
+                  } else {
+                    ammo = set(ammo, it.w, ammo[it.w] + it.q)
+                    wpn = it.w
+                  }
+                  msg = "куплено: ${it.n}"
+                  haptic("light")
+                } else {
+                  msg = "не хватает денег"
+                }
+                msgAt = gt
+              }
+              Text { text: it.n; color: white; fontSize: 14; weight: 1 }
+              Text { text: "$${it.p}"; color: cash >= it.p ? #7ee07e : alpha(white, 0.4); fontSize: 14; bold: true }
+            }
+          }
+        }
+      }
+    }
+
+    // заставка
+    if mode == "title" {
+      Column {
+        fill: true
+        align: center
+        justify: center
+        gap: 10
+        padding: 28
+        background: linear(0, 0, 0, 1, [alpha(black, 0.2), alpha(black, 0.75), alpha(black, 0.2)])
+        onTap: {
+          mode = "play"
+          px = HOME[0]
+          py = HOME[1]
+          ph = 90
+          pv = 0
+          hp = 100
+          heat = 0
+          bust = 0
+          inCar = false
+          cops = []
+          bullets = []
+          camX = HOME[0]
+          camY = HOME[1]
+          zoom = 1.15
+          job = null
+          armor = 0
+          taken = []
+          parked = BOATS + [{id: 0, x: HOME[0] + 50, y: HOME[1] + 17, h: 90, t: 2, c: #e8453c, hp: 80}] + range(55).map(i => [random(0, N), random(0, N - 1), random(2), random(2), random(0, 140)].map(r => {
+            id: 100000 + i,
+            x: r[2] == 0 ? r[0] * 260 + 50 + (r[3] == 0 ? 28 : -28) : r[1] * 260 + 110 + r[4],
+            y: r[2] == 0 ? r[1] * 260 + 110 + r[4] : r[0] * 260 + 50 + (r[3] == 0 ? 28 : -28),
+            h: r[2] == 0 ? (r[3] == 0 ? 0 : 180) : (r[3] == 0 ? 90 : 270),
+            t: [0, 0, 1, 1, 2, 3, 8, 7][random(8)], c: [#e8453c, #3c7be8, #f2f2f2, #2b2b2b, #3cb371, #f0a030, #8a4fd8, #9aa4ad][random(8)], hp: 100
+          })[0])
+          msg = "красная тачка рядом — садись"
+          msgAt = gt
+        }
+        Text { text: "УГОН"; fontSize: 64; fontWeight: 900; color: #f2c230; align: center; letterSpacing: 4 }
+        Text { text: "город · море · тачки · погони · заказы"; fontSize: 16; color: white; align: center }
+        Spacer { height: 10 }
+        Column {
+          fill: width
+          padding: 16
+          gap: 8
+          radius: 20
+          background: alpha(#0d1117, 0.82)
+          Text { text: "палец — джойстик, тяни куда ехать или идти"; color: alpha(white, 0.9); fontSize: 14; align: center }
+          Text { text: "«угнать» — любую машину рядом, даже полицейскую"; color: alpha(white, 0.9); fontSize: 14; align: center }
+          Text { text: "«огонь» — держи · кнопка выше меняет оружие"; color: alpha(white, 0.9); fontSize: 14; align: center }
+          Text { text: "в машине — «нитро» для рывка"; color: alpha(white, 0.9); fontSize: 14; align: center }
+          Text { text: "у пирсов стоят катера: уходи от погони морем"; color: #6fd3e0; fontSize: 14; align: center }
+          Text { text: "★ преступления злят полицию; с трёх звёзд стреляют, с четырёх — спецназ"; color: alpha(white, 0.9); fontSize: 14; align: center }
+          Text { text: "$ разборка · ✦ покраска $50 · ⊕ оружейная · ! 9 видов заданий"; color: #f2c230; fontSize: 14; align: center }
+          Text { text: "на улицах: + аптечки, ◆ броня, $ деньги, А Д Б патроны"; color: alpha(white, 0.9); fontSize: 14; align: center }
+        }
+        Spacer { height: 10 }
+        Text { text: best > 0 ? "рекорд $${fmtNum(best)}" : ""; color: #7ee07e; align: center }
+        Text { text: "нажми, чтобы начать"; fontSize: 18; bold: true; color: white; align: center }
+      }
+    }
+  }
+}
