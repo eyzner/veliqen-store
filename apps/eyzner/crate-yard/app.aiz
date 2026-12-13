@@ -1,0 +1,315 @@
+app "crate yard" {
+  meta { description: "Cranes drop crates into the yard: push them into place, jump onto them, fill the bottom row to clear it, and don't get one on your head"; version: "1.0"; license: "MIT"; category: "games"; aiz: 23 }
+  // How it works: the yard is a grid of C x R cells kept as one flat list `g`, row 0 at the bottom,
+  // 0 for empty and 1..5 for a crate's color. Every TICK seconds everything that isn't resting on
+  // a continuous stack falls one cell; between ticks it's drawn part of the way down, so falls look
+  // smooth. The worker is two cells high (feet at wy, head at wy + 1).
+  title: ""
+  fps: mode == "play" ? 60 : 10
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1F2433"/>
+    <rect x="28" y="40" width="200" height="16" rx="8" fill="#5A6278"/>
+    <rect x="96" y="30" width="64" height="34" rx="10" fill="#F2C94C"/>
+    <rect x="122" y="64" width="12" height="26" fill="#C9CED8"/>
+    <rect x="88" y="90" width="80" height="62" rx="10" fill="#E8A23A"/>
+    <rect x="88" y="138" width="80" height="14" rx="6" fill="#B8741F"/>
+    <path d="M100 102L156 140" stroke="#8A5418" stroke-width="10" stroke-linecap="round"/>
+    <rect x="30" y="170" width="70" height="62" rx="10" fill="#E8A23A"/>
+    <rect x="30" y="218" width="70" height="14" rx="6" fill="#B8741F"/>
+    <path d="M42 182L88 220" stroke="#8A5418" stroke-width="10" stroke-linecap="round"/>
+    <rect x="156" y="170" width="70" height="62" rx="10" fill="#4FB0C6"/>
+    <rect x="156" y="218" width="70" height="14" rx="6" fill="#2F7E91"/>
+    <path d="M168 182L214 220" stroke="#22606F" stroke-width="10" stroke-linecap="round"/>
+  </svg>"""
+
+  state mode = "title"
+  state best = 0 persist
+  state score = 0
+  state rows = 0
+  state g = range(100).map(i => 0)
+  state wx = 4
+  state wy = 0
+  state face = 1
+  state hang = 0
+  state acc = 0
+  state gt = 0
+  state cranes = []
+  state spawnAt = 0
+  state moveReq = 0
+  state jumpReq = false
+  state flashAt = -10
+  state why = ""
+
+  let C = 10
+  let R = 10
+  let TICK = 0.1
+  let level = 1 + floor(rows / 5)
+  // a crate is settled when every cell under it, down to the floor, holds a crate
+  let st = range(R * C).map(i => g[i] != 0 && (i < C || all(range(floor(i / C)), k => g[k * C + i % C] != 0)))
+  let kinds = [orange, yellow, cyan, magenta, green]
+  let WORKER = """
+    ..hhhh..
+    .hhhhhh.
+    hhhhhhhh
+    ..ssss..
+    ..sses..
+    ..ssss..
+    ...ss...
+    .bbbbbb.
+    bbbbbbbb
+    sbbbbbbs
+    sbbbbbbs
+    .bbbbbb.
+    .bb..bb.
+    .bb..bb.
+    .bb..bb.
+    kkk..kkk
+  """
+
+  every frame {
+    if mode == "play" {
+      gt = gt + dt
+      hang = hang - dt
+
+      // Left or right: step, or push a crate that has nothing on it into an empty cell.
+      if moveReq != 0 {
+        let d = moveReq
+        let nx = wx + d
+        moveReq = 0
+        face = d
+        if nx >= 0 && nx < C && g[(wy + 1) * C + nx] == 0 {
+          if g[wy * C + nx] == 0 {
+            wx = nx
+          } else if nx + d >= 0 && nx + d < C && g[wy * C + nx + d] == 0 && st[wy * C + nx] {
+            g = set(set(g, wy * C + nx + d, g[wy * C + nx]), wy * C + nx, 0)
+            wx = nx
+          }
+        }
+      }
+
+      // Jump: up one cell, and a moment in the air to step onto a crate.
+      if jumpReq {
+        jumpReq = false
+        if (wy == 0 || g[(wy - 1) * C + wx] != 0) && wy + 2 < R && g[(wy + 2) * C + wx] == 0 {
+          wy = wy + 1
+          hang = 0.38
+        }
+      }
+
+      // Cranes run along the rail and let go over their column.
+      cranes = cranes.map(k => merge(k, {x: k.x + k.v * dt}))
+      let arrived = cranes.filter(k => k.t >= 0 && (k.v > 0 ? k.x >= k.t : k.x <= k.t))
+      if len(arrived) > 0 {
+        let g0 = g
+        g = reduce(arrived, (a, k) => a[(R - 1) * C + k.t] == 0 ? set(a, (R - 1) * C + k.t, k.k) : a, g)
+        cranes = cranes.map(k => k.t >= 0 && (k.v > 0 ? k.x >= k.t : k.x <= k.t) ? merge(k, {t: -1, has: g0[(R - 1) * C + k.t] != 0}) : k)
+        score = score + len(arrived)
+      }
+      cranes = cranes.filter(k => k.x > -2.5 && k.x < C + 1.5)
+
+      if gt >= spawnAt {
+        let open = range(C).filter(c => g[(R - 1) * C + c] == 0)
+        if len(open) > 0 && len(cranes) < min(4, 1 + floor(level / 2)) {
+          let left = random() < 0.5
+          cranes = cranes + [{x: left ? -2 : C + 1, v: (left ? 1 : -1) * (2.4 + level * 0.35), t: open[random(len(open))], k: random(1, 5), has: true}]
+        }
+        spawnAt = gt + max(0.6, 2.4 - level * 0.2)
+      }
+
+      // The tick: crates fall, the worker falls, a full bottom row goes.
+      acc = acc + dt
+      if acc >= TICK {
+        acc = min(acc - TICK, TICK)
+        let s = range(R * C).map(i => g[i] != 0 && (i < C || all(range(floor(i / C)), k => g[k * C + i % C] != 0)))
+        let ng = range(R * C).map(i => g[i] != 0 && s[i] ? g[i] : (i + C < R * C && g[i + C] != 0 && !s[i + C] ? g[i + C] : 0))
+        if ng[wy * C + wx] != 0 || ng[(wy + 1) * C + wx] != 0 {
+          g = ng
+          mode = "over"
+          why = "a crate fell on your head"
+          best = max(best, score)
+          haptic("strong")
+        } else {
+          let full = all(range(C), c => ng[c] != 0)
+          g = full ? drop(ng, C) + range(C).map(c => 0) : ng
+          if full {
+            rows = rows + 1
+            score = score + 100 * (1 + floor(rows / 5))
+            flashAt = gt
+            wy = max(0, wy - 1)
+            haptic()
+          }
+          if hang <= 0 && wy > 0 && g[(wy - 1) * C + wx] == 0 {
+            wy = wy - 1
+          }
+          if any(range(C), c => g[(R - 1) * C + c] != 0 && all(range(R - 1), k => g[k * C + c] != 0)) {
+            mode = "over"
+            why = "the yard is full"
+            best = max(best, score)
+            haptic("strong")
+          }
+        }
+      }
+    }
+  }
+
+  // A round control: holding it repeats, as a keyboard's keys do.
+  component Pad(glyph, dir) {
+    Box {
+      size: 60
+      radius: 30
+      align: center
+      background: alpha(surface, 0.55)
+      border: 1
+      borderColor: alpha(foreground, 0.12)
+      repeats: true
+      onPress: {
+        if mode == "play" && repeat % 3 == 0 { moveReq = dir }
+      }
+      Text { text: glyph; fontSize: 22; color: foreground; align: center }
+    }
+  }
+
+  Column {
+    fill: true
+    padding: [16, 8, 16, 12]
+    gap: 12
+
+    // header: dot, name, score; level and best on the right
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      Box { size: 10; radius: 5; background: mode == "play" ? accent : alpha(foreground, 0.3) }
+      Column {
+        weight: 1
+        gap: 0
+        Text { text: "crate yard"; fontSize: 13; color: muted }
+        Text { text: fmtNum(score); fontSize: 40; fontWeight: 300 }
+      }
+      Column {
+        gap: 2
+        align: end
+        Text { text: "level ${level}"; fontSize: 15 }
+        Text { text: "rows ${rows} · best ${fmtNum(best)}"; fontSize: 13; color: muted }
+      }
+    }
+
+    // the yard
+    Box {
+      fill: width
+      weight: 1
+      radius: 16 * corners
+      clip: true
+      background: surface
+      Canvas {
+        fill: true
+        let cs = min((width - 16) / C, (height - 12) / (R + 1.9))
+        let ox = (width - cs * C) / 2
+        let oy = height - 6 - cs * R
+        let ph = mode == "play" ? clamp(acc / TICK, 0, 1) : 0
+        let ry = oy - cs * 1.6
+
+        // the rail, the floor and faint column lines
+        rect(ox - 6, ry, cs * C + 12, cs * 0.16, radius: cs * 0.08, fill: alpha(foreground, 0.22))
+        for c in range(C + 1) {
+          line(ox + c * cs, oy, ox + c * cs, oy + cs * R, stroke: alpha(foreground, 0.04), width: 1)
+        }
+        line(ox, oy + cs * R, ox + cs * C, oy + cs * R, stroke: border, width: 2)
+        if gt - flashAt < 0.35 {
+          rect(ox, oy + cs * (R - 1), cs * C, cs, radius: cs * 0.14, fill: alpha(accent, 0.5 * (1 - (gt - flashAt) / 0.35)))
+        }
+
+        // crates
+        for i in range(R * C) {
+          if g[i] != 0 {
+            let cx = ox + (i % C) * cs
+            let cy = oy + (R - 1 - floor(i / C)) * cs + (st[i] ? 0 : ph * cs)
+            let col = kinds[g[i] - 1]
+            rect(cx + 1.5, cy + 1.5, cs - 3, cs - 3, radius: cs * 0.14, fill: col)
+            rect(cx + 1.5, cy + cs * 0.74, cs - 3, cs * 0.24, radius: cs * 0.1, fill: alpha(black, 0.18))
+            line(cx + cs * 0.24, cy + cs * 0.26, cx + cs * 0.76, cy + cs * 0.7, stroke: alpha(black, 0.28), width: max(2, cs * 0.09), cap: round)
+          }
+        }
+
+        // cranes, with the crate they carry hanging just above the yard
+        for k in cranes {
+          let kx = ox + k.x * cs + cs / 2
+          rect(kx - cs * 0.42, ry - cs * 0.14, cs * 0.84, cs * 0.44, radius: cs * 0.14, fill: accent)
+          if k.has {
+            line(kx, ry + cs * 0.3, kx, oy - cs + 1, stroke: alpha(foreground, 0.55), width: 2)
+            rect(kx - cs / 2 + 1.5, oy - cs + 1.5, cs - 3, cs - 3, radius: cs * 0.14, fill: kinds[k.k - 1])
+            rect(kx - cs / 2 + 1.5, oy - cs * 0.26, cs - 3, cs * 0.24, radius: cs * 0.1, fill: alpha(black, 0.18))
+            line(kx - cs * 0.26, oy - cs * 0.74, kx + cs * 0.26, oy - cs * 0.3, stroke: alpha(black, 0.28), width: max(2, cs * 0.09), cap: round)
+          } else {
+            line(kx, ry + cs * 0.3, kx, ry + cs * 0.7, stroke: alpha(foreground, 0.55), width: 2)
+          }
+        }
+
+        // the worker
+        let wpx = ox + wx * cs
+        let falling = mode == "play" && hang <= 0 && wy > 0 && g[(wy - 1) * C + wx] == 0
+        let wpy = oy + (R - 2 - wy) * cs + (falling ? ph * cs : 0)
+        scale(face, 1, wpx + cs / 2, wpy + cs) {
+          sprite(WORKER, wpx, wpy, cs / 8, palette: {h: yellow, s: #F1C27D, e: #1A1B26, b: blue, k: alpha(foreground, 0.7)})
+        }
+
+        onTap: {
+          if mode != "play" {
+            mode = "play"
+            score = 0
+            rows = 0
+            g = range(100).map(i => 0)
+            wx = 4
+            wy = 0
+            face = 1
+            hang = 0
+            acc = 0
+            gt = 0
+            cranes = []
+            spawnAt = 0.6
+            moveReq = 0
+            jumpReq = false
+            flashAt = -10
+          }
+        }
+      }
+      if mode != "play" {
+        Column {
+          fill: true
+          align: center
+          justify: center
+          gap: 8
+          padding: 24
+          background: alpha(surface, 0.72)
+          Text { text: mode == "title" ? "crate yard" : "game over"; fontSize: 36; fontWeight: 300; align: center; color: mode == "over" ? red : foreground }
+          Text { text: mode == "title" ? "push crates, fill the bottom row" : why; fontSize: 15; color: muted; align: center }
+          if mode == "over" {
+            Text { text: "${fmtNum(score)} points · ${rows} rows"; fontSize: 16; align: center }
+          }
+          Spacer { height: 8 }
+          Text { text: "tap to ${mode == "title" ? "start" : "play again"}"; fontSize: 15; color: accent; align: center }
+        }
+      }
+    }
+
+    // controls: left and right discs, jump on an accent disc
+    Row {
+      fill: width
+      align: center
+      gap: 14
+      Pad { glyph: "◀"; dir: -1 }
+      Pad { glyph: "▶"; dir: 1 }
+      Spacer { weight: 1 }
+      Box {
+        size: 68
+        radius: 34
+        align: center
+        background: accent
+        onPress: {
+          if mode == "play" { jumpReq = true }
+        }
+        Text { text: "▲"; fontSize: 24; color: background; align: center }
+      }
+    }
+  }
+}
