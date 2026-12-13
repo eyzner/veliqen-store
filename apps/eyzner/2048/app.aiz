@@ -1,0 +1,460 @@
+app "2048" {
+  meta { description: "2048 с режимами, комбо, отменой ходов и молотом"; version: "1.0"; license: "MIT"; category: "games"; aiz: 23 }
+  // Плитки — список {id, v, r, c}. Ход: каждая линия сортируется по направлению,
+  // сливается через reduce и расставляется заново. Слитая плитка оставляет "призрака",
+  // который доезжает до места слияния и исчезает; новые плитки выпрыгивают, слитые — подпрыгивают.
+  title: ""
+  back: view == "game"
+  onBack: view = "menu"
+  fps: 60
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="28" y="28" width="200" height="200" rx="26" fill="#24283B"/>
+    <rect x="44" y="44" width="80" height="80" rx="16" fill="#2EC4B6"/>
+    <rect x="132" y="44" width="80" height="80" rx="16" fill="#FF9F1C"/>
+    <rect x="44" y="132" width="80" height="80" rx="16" fill="#E71D63"/>
+    <rect x="132" y="132" width="80" height="80" rx="16" fill="#FFD23F"/>
+    <rect x="132" y="132" width="80" height="20" rx="10" fill="#FFF3B0" fill-opacity="0.6"/>
+    <path d="M152 172h40M172 152v40" stroke="#1A1B26" stroke-width="12" stroke-linecap="round"/>
+  </svg>"""
+
+  // --- состояние ---
+  state view = "menu"
+  state mode = "classic" persist
+  state tiles = [] persist
+  state score = 0 persist
+  state nextId = 0 persist
+  state undos = 2 persist
+  state hammers = 1 persist
+  state topTile = 0 persist
+  state won = false persist
+  state keepGoing = false persist
+  state left = 90 persist
+  state moves = 0 persist
+  state past = [] persist
+  state bests = {} persist
+  state hammerMode = false
+  state startReq = 0
+  state req = {d: "", n: 0}
+  // анимации
+  state ghosts = []
+  state fresh = []
+  state bump = []
+  state phase = 2
+  state fxT = 0
+  state toast = ""
+  state toastT = 0
+  state comboText = ""
+  state comboT = 0
+  // свайп
+  state ddx = 0
+  state ddy = 0
+
+  let N = mode == "mini" ? 3 : (mode == "big" ? 5 : 4)
+  let goal = mode == "mini" ? 256 : (mode == "big" ? 4096 : 2048)
+  let blitz = mode == "blitz"
+  let best = max(get(bests, mode, 0), score)
+  let W = screenWidth ?? 400
+  let H = screenHeight ?? 800
+  let BW = min(W - 32, H - 290)
+  let GAP = N == 5 ? 7 : 9
+  let CELL = (BW - GAP * (N + 1)) / N
+  let pows = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072]
+  let hues = [0, 0, 190, 160, 120, 82, 45, 28, 10, 345, 48, 300, 270, 240, 210, 180, 150]
+  let grid = range(N * N).map(i => (find(tiles, t => t.r * N + t.c == i) ?? {v: 0}).v)
+  let canMove = any(grid, v => v == 0) || any(range(N * N), i => (i % N < N - 1 && grid[i] == grid[i + 1]) || (i < N * (N - 1) && grid[i] == grid[i + N]))
+  let started = len(tiles) > 0
+  let over = started && (!canMove || (blitz && left <= 0))
+  let showWin = won && !keepGoing && !blitz
+  let maxTile = max(tiles.map(t => t.v)) ?? 0
+
+  // --- новая игра ---
+  on startReq {
+    let a = random(N * N)
+    let b0 = random(N * N - 1)
+    let b = b0 >= a ? b0 + 1 : b0
+    tiles = [{id: 1, v: random() < 0.9 ? 2 : 4, r: floor(a / N), c: a % N}, {id: 2, v: 2, r: floor(b / N), c: b % N}]
+    nextId = 3
+    score = 0
+    undos = 2
+    hammers = 1
+    topTile = 0
+    won = false
+    keepGoing = false
+    left = 90
+    moves = 0
+    past = []
+    ghosts = []
+    bump = []
+    fresh = [1, 2]
+    phase = 0
+    fxT = 0
+    hammerMode = false
+    view = "game"
+  }
+
+  // --- ход ---
+  on req {
+    if !over && !showWin && value.d != "" {
+      let d = value.d
+      let horiz = d == "l" || d == "r"
+      let rev = d == "r" || d == "d"
+      let lines = range(N).map(k => tiles.filter(t => (horiz ? t.r : t.c) == k).sortBy(t => (horiz ? t.c : t.r) * (rev ? -1 : 1)))
+      let merged = lines.map(line => reduce(line, (acc, t) => len(acc) > 0 && acc[-1].v == t.v && !acc[-1].m ? set(acc, -1, merge(acc[-1], {v: t.v * 2, m: true, gone: t.id})) : flatten([acc, [merge(t, {m: false, gone: null})]]), []))
+      let placed = flatten(range(N).map(k => merged[k].map((t, i) => merge(t, horiz ? {r: k, c: rev ? N - 1 - i : i} : {r: rev ? N - 1 - i : i, c: k}))))
+      let before = join(tiles.sortBy(t => t.id).map(t => "${t.id}:${t.r}:${t.c}"), ",")
+      let after = join(placed.filter(t => !t.m).sortBy(t => t.id).map(t => "${t.id}:${t.r}:${t.c}"), ",")
+      let merges = count(placed, t => t.m)
+      if merges > 0 || before != after {
+        let gained = sum(placed, t => t.m ? t.v : 0)
+        let mult = merges >= 3 ? merges - 1 : 1
+        let empty = range(N * N).filter(i => !any(placed, t => t.r * N + t.c == i))
+        let cell = empty[random(len(empty))]
+        let nt = {id: nextId, v: random() < 0.9 ? 2 : 4, r: floor(cell / N), c: cell % N, m: false}
+        let newMax = max(placed.map(t => t.v))
+        past = take(flatten([[{tiles: tiles, score: score, left: left}], past]), 6)
+        ghosts = placed.filter(t => t.m).map(t => merge(t, {id: t.gone, v: t.v / 2, m: false}))
+        bump = placed.filter(t => t.m).map(t => t.id)
+        fresh = [nextId]
+        tiles = flatten([placed, [nt]])
+        nextId = nextId + 1
+        score = score + gained * mult
+        moves = moves + 1
+        phase = 0
+        fxT = 0
+        if score > get(bests, mode, 0) { bests = set(bests, mode, score) }
+        if mult > 1 {
+          comboText = "комбо ×${mult}"
+          comboT = 1.1
+          haptic("strong")
+        } else if merges > 0 {
+          haptic("light")
+        }
+        if blitz {
+          let bonus = count(placed, t => t.m && t.v >= 32)
+          if bonus > 0 { left = left + bonus * 2; toast = "+${bonus * 2} с"; toastT = 0.9 }
+        }
+        if newMax > topTile && newMax >= 128 {
+          topTile = newMax
+          hammers = hammers + 1
+          undos = undos + 1
+          toast = "плитка ${newMax}! +1 молот, +1 отмена"
+          toastT = 1.8
+        }
+        if newMax >= goal && !won { won = true; haptic("strong") }
+      }
+    }
+  }
+
+  every frame {
+    if phase < 2 {
+      fxT = fxT + dt
+      if phase == 0 && fxT > 0.12 {
+        phase = 1
+        ghosts = []
+      } else if phase == 1 && fxT > 0.32 {
+        phase = 2
+        fresh = []
+        bump = []
+      }
+    }
+    if toastT > 0 { toastT = toastT - dt }
+    if comboT > 0 { comboT = comboT - dt }
+  }
+
+  every 1s {
+    if blitz && view == "game" && moves > 0 && left > 0 && !showWin { left = left - 1 }
+  }
+
+  component Chip(label, val, tint = foreground) {
+    Column {
+      gap: 0
+      align: center
+      padding: [14, 8]
+      radius: 16 * corners
+      background: alpha(surface, 0.6)
+      border: 1
+      borderColor: alpha(foreground, 0.1)
+      Text { text: label; fontSize: 11; color: muted; align: center }
+      Text { text: val; fontSize: 20; fontWeight: 600; color: tint; align: center }
+    }
+  }
+
+  component Tool(glyph, n, on = false, dim = false) {
+    Box {
+      align: center
+      Box {
+        size: 52
+        radius: 26
+        align: center
+        background: on ? accent : alpha(surface, 0.55)
+        border: 1
+        borderColor: alpha(foreground, 0.12)
+        opacity: dim ? 0.4 : 1
+        Text { text: glyph; fontSize: 22; align: center; color: on ? background : foreground }
+      }
+      if n != null {
+        Box {
+          offset: [18, -18]
+          size: 20
+          radius: 10
+          align: center
+          background: accent
+          Text { text: "${n}"; fontSize: 11; bold: true; color: background; align: center }
+        }
+      }
+    }
+  }
+
+  component ModeCard(name, sub, info, rec) {
+    Row {
+      padding: [18, 16]
+      radius: 20 * corners
+      background: alpha(surface, 0.7)
+      border: 1
+      borderColor: alpha(foreground, 0.1)
+      align: center
+      gap: 14
+      Column {
+        weight: 1
+        gap: 2
+        Text { text: name; fontSize: 20; fontWeight: 500 }
+        Text { text: sub; fontSize: 13; color: muted }
+      }
+      Column {
+        gap: 0
+        align: end
+        Text { text: info; fontSize: 12; color: muted; align: end }
+        Text { text: rec > 0 ? "рекорд ${fmtNum(rec)}" : "—"; fontSize: 13; color: accent; align: end }
+      }
+    }
+  }
+
+  Column {
+    fill: true
+    background: linear(0, 0, 0, 1, [background, mix(background, accent, 0.06)])
+    padding: [16, 12, 16, 12]
+    gap: 14
+
+    if view == "menu" {
+      // ---------- меню ----------
+      Spacer { height: 18 }
+      Row {
+        align: center
+        Box { size: 10; radius: 5; background: accent }
+        Text { text: "головоломка"; color: muted; fontSize: 14 }
+      }
+      Text { text: "2048"; fontSize: 64; fontWeight: 200; letterSpacing: -2 }
+      Text { text: "сдвигай плитки, складывай одинаковые. собери несколько пар за один ход — получишь комбо-множитель. каждая новая плитка от 128 даёт молот и отмену."; color: alpha(foreground, 0.75); fontSize: 14 }
+      Spacer { height: 6 }
+      if started && !over {
+        Row {
+          padding: [18, 14]
+          radius: 20 * corners
+          background: accent
+          align: center
+          onTap: view = "game"
+          Column {
+            weight: 1
+            gap: 0
+            Text { text: "продолжить"; fontSize: 18; fontWeight: 600; color: background }
+            Text { text: "${mode} · счёт ${fmtNum(score)}"; fontSize: 13; color: alpha(background, 0.75) }
+          }
+          Text { text: "▶"; fontSize: 20; color: background }
+        }
+      }
+      Box { onTap: { mode = "classic"; startReq = startReq + 1 }
+        ModeCard { name: "классика"; sub: "4×4 · цель 2048"; info: "обычные правила"; rec: get(bests, "classic", 0) } }
+      Box { onTap: { mode = "mini"; startReq = startReq + 1 }
+        ModeCard { name: "тесно"; sub: "3×3 · цель 256"; info: "каждый ход на счету"; rec: get(bests, "mini", 0) } }
+      Box { onTap: { mode = "big"; startReq = startReq + 1 }
+        ModeCard { name: "простор"; sub: "5×5 · цель 4096"; info: "длинная партия"; rec: get(bests, "big", 0) } }
+      Box { onTap: { mode = "blitz"; startReq = startReq + 1 }
+        ModeCard { name: "блиц"; sub: "4×4 · 90 секунд"; info: "слияние от 32: +2 с"; rec: get(bests, "blitz", 0) } }
+    } else {
+      // ---------- игра ----------
+      Row {
+        align: center
+        gap: 8
+        Column {
+          weight: 1
+          gap: 0
+          Text { text: "2048"; fontSize: 34; fontWeight: 300 }
+          Text { text: mode == "classic" ? "классика" : (mode == "mini" ? "тесно 3×3" : (mode == "big" ? "простор 5×5" : "блиц")); fontSize: 13; color: muted }
+        }
+        if blitz { Chip { label: "время"; val: "${max(0, left)}"; tint: left <= 10 ? red : foreground } }
+        Chip { label: "счёт"; val: fmtNum(score); tint: accent }
+        Chip { label: "рекорд"; val: fmtNum(best) }
+      }
+
+      // подсказка / тост
+      Box {
+        height: 22
+        fill: width
+        align: center
+        if toastT > 0 {
+          Text { text: toast; color: accent; fontSize: 14; bold: true; align: center }
+        } else if hammerMode {
+          Text { text: "коснись плитки, чтобы разбить её"; color: red; fontSize: 14; align: center }
+        } else if blitz && moves == 0 {
+          Text { text: "таймер пойдёт с первого хода"; color: muted; fontSize: 13; align: center }
+        } else {
+          Text { text: "макс. плитка ${maxTile}  ·  ходов ${moves}"; color: muted; fontSize: 13; align: center }
+        }
+      }
+
+      // поле + свайпы
+      Column {
+        weight: 1
+        fill: width
+        align: center
+        justify: center
+        onDrag: { ddx = ddx + dx; ddy = ddy + dy }
+        onDragEnd: {
+          let ax = abs(ddx) > 4 || abs(ddy) > 4 ? ddx : vx
+          let ay = abs(ddx) > 4 || abs(ddy) > 4 ? ddy : vy
+          ddx = 0
+          ddy = 0
+          if !hammerMode && max(abs(ax), abs(ay)) > 16 {
+            req = {d: abs(ax) > abs(ay) ? (ax > 0 ? "r" : "l") : (ay > 0 ? "d" : "u"), n: req.n + 1}
+          }
+        }
+        Box {
+          width: BW
+          height: BW
+          align: topStart
+          radius: 18 * corners
+          background: alpha(foreground, 0.07)
+          border: hammerMode ? 2 : 0
+          borderColor: red
+          ripple: false
+          onTap: {
+            if hammerMode {
+              let cc = floor((x - GAP / 2) / (CELL + GAP))
+              let rr = floor((y - GAP / 2) / (CELL + GAP))
+              let hit = find(tiles, t => t.r == rr && t.c == cc)
+              if hit != null && len(tiles) > 1 {
+                past = take(flatten([[{tiles: tiles, score: score, left: left}], past]), 6)
+                tiles = tiles.filter(t => t.id != hit.id)
+                hammers = hammers - 1
+                hammerMode = false
+                haptic("strong")
+                toast = "бах! плитка ${hit.v} разбита"
+                toastT = 1.2
+              }
+            }
+          }
+          for i in range(N * N) {
+            Box {
+              width: CELL
+              height: CELL
+              offset: [GAP + (i % N) * (CELL + GAP), GAP + floor(i / N) * (CELL + GAP)]
+              radius: 12 * corners
+              background: alpha(foreground, 0.06)
+            }
+          }
+          for t in flatten([ghosts, tiles]) key t.id {
+            let lv = indexOf(pows, t.v)
+            let low = lv <= 1
+            let digits = len(str(t.v))
+            Box {
+              width: CELL
+              height: CELL
+              align: center
+              offset: [GAP + t.c * (CELL + GAP), GAP + t.r * (CELL + GAP)]
+              animate offset: tween(110ms, "out")
+              scale: contains(fresh, t.id) && phase == 0 ? 0 : (contains(bump, t.id) && phase == 1 ? 1.16 : 1)
+              animate scale: spring(0.45, 700)
+              radius: 12 * corners
+              background: low ? alpha(foreground, lv == 0 ? 0.14 : 0.22) : hsl(hues[min(lv, 16)], t.v >= 2048 ? 0.85 : 0.62, t.v == 2048 ? 0.52 : 0.48)
+              border: t.v >= 2048 ? 2 : 0
+              borderColor: alpha(white, 0.7)
+              Text {
+                text: "${t.v}"
+                align: center
+                fontWeight: 700
+                fontSize: CELL * (digits <= 2 ? 0.42 : (digits == 3 ? 0.34 : (digits == 4 ? 0.27 : 0.21)))
+                color: low ? foreground : white
+              }
+            }
+          }
+          // комбо поверх поля
+          if comboT > 0 {
+            Box {
+              width: BW
+              height: BW
+              align: center
+              Text { text: comboText; fontSize: 40; fontWeight: 800; color: accent; align: center; opacity: min(1, comboT * 2); scale: 1 + (1.1 - comboT) * 0.3 }
+            }
+          }
+          if over || showWin {
+            Column {
+              width: BW
+              height: BW
+              radius: 18 * corners
+              background: alpha(background, 0.82)
+              align: center
+              justify: center
+              gap: 10
+              Text { text: showWin ? "ты собрал ${goal}!" : (blitz && left <= 0 ? "время вышло" : "ходов нет"); fontSize: 30; fontWeight: 300; align: center }
+              Text { text: "счёт ${fmtNum(score)}${score >= get(bests, mode, 0) && score > 0 ? " · новый рекорд!" : ""}"; color: accent; fontSize: 16; align: center }
+              Row {
+                gap: 12
+                if showWin {
+                  Box { padding: [20, 12]; radius: 24; background: accent; onTap: keepGoing = true
+                    Text { text: "играть дальше"; color: background; bold: true } }
+                } else if !blitz && undos > 0 && len(past) > 0 {
+                  Box { padding: [20, 12]; radius: 24; background: alpha(surface, 0.8); border: 1; borderColor: alpha(foreground, 0.15)
+                    onTap: { tiles = past[0].tiles; score = past[0].score; past = drop(past, 1); undos = undos - 1; ghosts = []; phase = 2 }
+                    Text { text: "↶ отменить (${undos})" } }
+                }
+                Box { padding: [20, 12]; radius: 24; background: showWin ? alpha(surface, 0.8) : accent; onTap: startReq = startReq + 1
+                  Text { text: "заново"; color: showWin ? foreground : background; bold: true } }
+              }
+            }
+          }
+        }
+      }
+
+      // инструменты
+      Row {
+        justify: spaceEvenly
+        fill: width
+        padding: [0, 6, 0, 12]
+        Box {
+          onTap: {
+            if undos > 0 && len(past) > 0 {
+              tiles = past[0].tiles
+              score = past[0].score
+              if blitz { left = past[0].left }
+              past = drop(past, 1)
+              undos = undos - 1
+              ghosts = []
+              fresh = []
+              bump = []
+              phase = 2
+              hammerMode = false
+            }
+          }
+          radius: 26
+          Tool { glyph: "⟲"; n: undos; dim: undos == 0 || len(past) == 0 }
+        }
+        Box {
+          onTap: { if hammers > 0 { hammerMode = !hammerMode } }
+          radius: 26
+          Tool { glyph: "🔨"; n: hammers; on: hammerMode; dim: hammers == 0 }
+        }
+        Box {
+          onTap: startReq = startReq + 1
+          radius: 26
+          Tool { glyph: "↻"; n: null }
+        }
+        Box {
+          onTap: view = "menu"
+          radius: 26
+          Tool { glyph: "☰"; n: null }
+        }
+      }
+    }
+  }
+}
